@@ -1,8 +1,10 @@
 """SAP Datasphere connector using hdbcli for direct database access."""
 
 import asyncio
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from queue import Empty, LifoQueue
 from typing import Any
 
 from hdbcli import dbapi
@@ -28,6 +30,10 @@ class DatasphereConnector:
     Datasphere HANA database. Requires a database user created in
     Datasphere Space Management.
 
+    hdbcli connections must not be shared between threads (threadsafety = 1), so each
+    query borrows one from a pool. The pool never holds more than ``pool_size``
+    connections, because that is also the number of worker threads.
+
     Note: Your IP address may need to be added to Datasphere's IP allow-list.
 
     Example:
@@ -47,53 +53,88 @@ class DatasphereConnector:
     port: int = 443
     encrypt: bool = True
     ssl_validate_certificate: bool = True
-    timeout: int = 60
+    timeout: int = 60  # seconds, for connecting and for each query
     pool_size: int = 4
 
-    _connection: dbapi.Connection | None = field(default=None, init=False, repr=False)
+    _idle: LifoQueue = field(default_factory=LifoQueue, init=False, repr=False)
     _executor: ThreadPoolExecutor | None = field(default=None, init=False, repr=False)
 
+    _connect_lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False, repr=False)
+
+    @property
+    def is_connected(self) -> bool:
+        """Whether the connector has been opened."""
+        return self._executor is not None
+
     async def connect(self) -> None:
-        """Initialize the database connection."""
-        if self._connection is not None:
-            return
+        """Open the pool with one connection, to check the credentials."""
+        async with self._connect_lock:
+            if self._executor is not None:
+                return
 
-        self._executor = ThreadPoolExecutor(max_workers=self.pool_size)
+            executor = ThreadPoolExecutor(max_workers=self.pool_size)
+            try:
+                connection = await asyncio.get_running_loop().run_in_executor(
+                    executor, self._create_connection
+                )
+            except DatasphereConnectionError:
+                executor.shutdown(wait=False)
+                raise
+            self._idle.put(connection)
+            self._executor = executor
 
-        loop = asyncio.get_event_loop()
+    def _create_connection(self) -> dbapi.Connection:
+        """Create a synchronous hdbcli connection."""
         try:
-            self._connection = await loop.run_in_executor(
-                self._executor,
-                self._create_connection,
+            return dbapi.connect(
+                address=self.host,
+                port=self.port,
+                user=self.user,
+                password=self.password,
+                encrypt=self.encrypt,
+                sslValidateCertificate=self.ssl_validate_certificate,
+                connectTimeout=self.timeout * 1000,  # milliseconds
             )
         except dbapi.Error as e:
             raise DatasphereConnectionError(f"Connection failed: {e}") from e
 
-    def _create_connection(self) -> dbapi.Connection:
-        """Create a synchronous hdbcli connection."""
-        return dbapi.connect(
-            address=self.host,
-            port=self.port,
-            user=self.user,
-            password=self.password,
-            encrypt=self.encrypt,
-            sslValidateCertificate=self.ssl_validate_certificate,
-            connectTimeout=self.timeout * 1000,  # milliseconds
+    async def close(self) -> None:
+        """Wait for running queries, then close all connections."""
+        if self._executor is None:
+            return
+        executor, self._executor = self._executor, None
+        await asyncio.to_thread(executor.shutdown, wait=True)
+        while True:
+            try:
+                self._idle.get_nowait().close()
+            except Empty:
+                break
+
+    async def _run(self, operation: Callable[..., Any], *args: Any) -> Any:
+        """Run a blocking operation in a worker thread with its own connection."""
+        await self.connect()
+        return await asyncio.get_running_loop().run_in_executor(
+            self._executor, self._with_connection, operation, *args
         )
 
-    async def close(self) -> None:
-        """Close the database connection."""
-        if self._connection:
-            loop = asyncio.get_event_loop()
-            await loop.run_in_executor(
-                self._executor,
-                self._connection.close,
-            )
-            self._connection = None
+    def _with_connection(self, operation: Callable[..., Any], *args: Any) -> Any:
+        """Borrow a connection for one operation (runs in a worker thread)."""
+        try:
+            connection = self._idle.get_nowait()
+        except Empty:
+            connection = self._create_connection()
 
-        if self._executor:
-            self._executor.shutdown(wait=True)
-            self._executor = None
+        try:
+            result = operation(connection, *args)
+        except Exception:
+            # The connection may be broken or in mid-transaction. The next query opens a new one.
+            try:
+                connection.close()
+            except dbapi.Error:
+                pass
+            raise
+        self._idle.put(connection)
+        return result
 
     async def execute_sql(
         self,
@@ -112,28 +153,21 @@ class DatasphereConnector:
         Raises:
             DatasphereQueryError: If query execution fails
         """
-        if self._connection is None:
-            await self.connect()
-
-        loop = asyncio.get_event_loop()
         try:
-            return await loop.run_in_executor(
-                self._executor,
-                self._execute_sql_sync,
-                query,
-                parameters,
-            )
+            return await self._run(self._execute_sql_sync, query, parameters)
         except dbapi.Error as e:
             raise DatasphereQueryError(f"Query failed: {e}") from e
 
     def _execute_sql_sync(
         self,
+        connection: dbapi.Connection,
         query: str,
         parameters: tuple[Any, ...] | list[Any] | None,
     ) -> list[dict[str, Any]]:
         """Execute SQL synchronously (runs in executor)."""
-        cursor = self._connection.cursor()
+        cursor = connection.cursor()
         try:
+            cursor.setquerytimeout(self.timeout)  # also stops the query in HANA
             if parameters:
                 cursor.execute(query, parameters)
             else:
@@ -162,30 +196,23 @@ class DatasphereConnector:
         Returns:
             Number of affected rows
         """
-        if self._connection is None:
-            await self.connect()
-
-        loop = asyncio.get_event_loop()
         try:
-            return await loop.run_in_executor(
-                self._executor,
-                self._execute_many_sync,
-                query,
-                parameters_list,
-            )
+            return await self._run(self._execute_many_sync, query, parameters_list)
         except dbapi.Error as e:
             raise DatasphereQueryError(f"Batch execution failed: {e}") from e
 
     def _execute_many_sync(
         self,
+        connection: dbapi.Connection,
         query: str,
         parameters_list: list[tuple[Any, ...] | list[Any]],
     ) -> int:
         """Execute batch SQL synchronously (runs in executor)."""
-        cursor = self._connection.cursor()
+        cursor = connection.cursor()
         try:
+            cursor.setquerytimeout(self.timeout)  # also stops the query in HANA
             cursor.executemany(query, parameters_list)
-            self._connection.commit()
+            connection.commit()
             return cursor.rowcount
         finally:
             cursor.close()
@@ -242,7 +269,7 @@ class DatasphereConnector:
     async def health_check(self) -> bool:
         """Check if Datasphere connection is healthy."""
         try:
-            if self._connection is None:
+            if not self.is_connected:
                 return False
             result = await self.execute_sql("SELECT 1 FROM DUMMY")
             return len(result) == 1

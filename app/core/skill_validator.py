@@ -84,14 +84,6 @@ def validate_skill_directory(skill_path: Path) -> dict[str, Any]:
         errors.extend(yaml_errors)
         warnings.extend(yaml_warnings)
 
-    # Check knowledge directory
-    knowledge_dir = skill_path / "knowledge"
-    if knowledge_dir.exists():
-        if not any(knowledge_dir.iterdir()):
-            warnings.append("Knowledge directory is empty")
-    else:
-        warnings.append("No knowledge directory found (optional but recommended)")
-
     return {
         "valid": len(errors) == 0,
         "errors": errors,
@@ -167,14 +159,8 @@ def _validate_tools_yaml(path: Path) -> tuple[list[str], list[str]]:
             if "description" not in tool:
                 warnings.append(f"Tool '{tool.get('name', i)}' missing description")
 
-            # Check implementation or query_template
-            has_impl = "implementation" in tool
-            has_query = "query_template" in tool
-
-            if not has_impl and not has_query:
-                errors.append(
-                    f"Tool '{tool.get('name', i)}' needs 'implementation' or 'query_template'"
-                )
+            if "implementation" not in tool:
+                errors.append(f"Tool '{tool.get('name', i)}' needs an 'implementation'")
 
     except yaml.YAMLError as e:
         errors.append(f"Invalid YAML: {e}")

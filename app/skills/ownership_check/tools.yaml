@@ -1,22 +1,20 @@
 tools:
   - name: check_ownership
     description: |
-      Check if a company code is present in the defined scope and fiscal period.
+      Check if a company code is in a legal consolidation scope for a fiscal period.
 
-      Queries the database for records matching:
-      - The given fiscal period (FISCPER)
-      - The given company code (ZCOMPCODE)
-      - Scope conditions: (ZSCOPE IN S_LEGAL, S_LEGAL_DKK, S_LEGAL_SPECIAL AND ZVERSION 001)
-        OR (ZSCOPE = S_LEGAL AND ZVERSION = 021)
-
-      Returns True if any matching rows are found, False otherwise.
+      Covers S_LEGAL, S_LEGAL_DKK and S_LEGAL_SPECIAL for Actuals (version 001), and
+      S_LEGAL for Forecast (version 021). Returns a status (found, not_found or
+      check_failed) and the scope and version combinations that matched.
     parameters:
-      - name: param_fiscper
+      - name: company_code
         type: string
         required: true
-        description: Fiscal period to check (e.g. '2024001')
-      - name: param_cocd
+        pattern: '^[A-Za-z0-9_]{1,10}$'
+        description: Company code (CoCd), e.g. "1000"
+      - name: fiscal_period
         type: string
         required: true
-        description: Company code to check (e.g. '1000')
+        pattern: '^\d{4}0(0[1-9]|1[0-6])$'
+        description: Fiscal period as YYYYMMM, e.g. "2024001" for January 2024
     implementation: app.skills.ownership_check.tools:check_ownership

@@ -5,12 +5,11 @@ services:
     env_file: .env
     environment:
       ENV: development
-      DEBUG: "true"
-      LLM_PROVIDER: ollama
+      DEBUG: ${DEBUG:-false}
+      LLM_PROVIDER: ${LLM_PROVIDER:-ollama}
       OLLAMA_BASE_URL: http://host.docker.internal:11434
       OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen2.5:14b}
       DATABASE_URL: postgresql+asyncpg://skillian:skillian@postgres:5432/skillian
-      # BUSINESS_DATABASE_URL: postgresql://business:business@business-db:5432/business_db
     ports:
       - "8000:8000"
     depends_on:
@@ -24,6 +23,7 @@ services:
     command: ["uv", "run", "streamlit", "run", "ui/chat.py", "--server.address", "0.0.0.0"]
     environment:
       BACKEND_URL: http://app:8000
+      API_KEY: ${API_KEY:-}
       STREAMLIT_BROWSER_GATHER_USAGE_STATS: "false"
     ports:
       - "8501:8501"
@@ -32,7 +32,7 @@ services:
     restart: unless-stopped
 
   postgres:
-    image: pgvector/pgvector:pg18
+    image: postgres:18
     container_name: skillian-postgres
     environment:
       POSTGRES_USER: skillian
@@ -48,25 +48,5 @@ services:
       timeout: 5s
       retries: 5
 
-  # business-db:
-  #   image: postgres:18
-  #   container_name: skillian-business-db
-  #   environment:
-  #     POSTGRES_USER: business
-  #     POSTGRES_PASSWORD: business
-  #     POSTGRES_DB: business_db
-  #   ports:
-  #     - "5433:5432"
-  #   volumes:
-  #     - business_db_data:/var/lib/postgresql
-  #     - ./database/init.sql:/docker-entrypoint-initdb.d/01-init.sql
-  #     - ./database/seed.sql:/docker-entrypoint-initdb.d/02-seed.sql
-  #   healthcheck:
-  #     test: ["CMD-SHELL", "pg_isready -U business -d business_db"]
-  #     interval: 5s
-  #     timeout: 5s
-  #     retries: 5
-
 volumes:
   postgres_data:
-  # business_db_data:

@@ -17,8 +17,7 @@ class HealthResponse(BaseModel):
     llm_model: str
     skills_count: int
     tools_count: int
-    knowledge_documents: int
-    business_db_healthy: bool | None
+    demo_mode: bool = False
 
 
 class SkillInfo(BaseModel):
@@ -27,7 +26,6 @@ class SkillInfo(BaseModel):
     name: str
     description: str
     tools: list[dict]
-    knowledge_paths: list[str]
 
 
 class SkillsResponse(BaseModel):
@@ -66,42 +64,6 @@ class ChatResponse(BaseModel):
     session_id: str | None = None
     finished: bool = True
     timing: dict | None = None
-
-
-# Knowledge/RAG
-
-
-class SearchRequest(BaseModel):
-    """Knowledge search request."""
-
-    query: str = Field(min_length=1, max_length=1000)
-    k: int = Field(default=4, ge=1, le=20)
-    skill_filter: str | None = None
-
-
-class SearchResult(BaseModel):
-    """Single search result."""
-
-    content: str
-    source: str
-    skill: str
-    score: float | None = None
-
-
-class SearchResponse(BaseModel):
-    """Knowledge search response."""
-
-    results: list[SearchResult]
-    query: str
-    count: int
-
-
-class IngestResponse(BaseModel):
-    """Knowledge ingestion response."""
-
-    status: str
-    chunks_ingested: int
-    by_skill: dict[str, int]
 
 
 # Sessions

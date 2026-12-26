@@ -1,36 +1,30 @@
 tools:
   - name: check_data_availability
     description: |
-      Check if data exists in a Datasphere table for given filter criteria.
+      Check if rows exist in one Datasphere table for the given filters.
 
-      Executes a SQL query against the configured Datasphere table,
-      grouping by standard investigation dimensions (company code,
-      version, period, scope) and applying the specified filters.
+      Returns a status (found, not_found or check_failed), the row count, totals per key
+      figure, results per group, and the filters that were applied, including defaults.
 
-      Returns:
-      - Whether any data was found (non-zero aggregates)
-      - Grouped results showing which dimension combinations have data
-      - Aggregated key figures (e.g. SUM of CS_TRN_LC, CS_TRN_GC) per group,
-        or ROW_COUNT if no measures are configured for the table
-
-      Use this to verify data presence before branching investigation logic.
+      Use it for direct questions about what a table contains. To find out why data is
+      missing from a report, use run_investigation instead.
     parameters:
       - name: table
         type: string
         required: true
+        enum: ["CV_ZBC_AA61", "CV_ZBC_AA62", "CV_ZFI_AA01", "CV_ZBC_AA08Z"]
         description: >
-          Datasphere table name to check (e.g. 'CV_ZBC_AA61').
-          Refer to the investigation playbook for the correct table.
+          CV_ZBC_AA61 is reporting for versions 001 to 004, CV_ZBC_AA62 is reporting for
+          version 021 (forecast), CV_ZFI_AA01 is the BPC mart (no version or scope), and
+          CV_ZBC_AA08Z is company ownership.
       - name: filters
         type: object
         required: false
         description: >
-          Filter conditions as column:value pairs. Use actual Datasphere
-          column names (e.g. {"ZCOMPCODE": "1110", "FISCPER": "2024012"}).
+          Column and value pairs, e.g. {"ZCOMPCODE": "1110", "FISCPER": "2024012"}.
+          Columns are ZCOMPCODE, FISCPER (YYYYMMM), ZVERSION, ZSCOPE and ZGRPACCT.
       - name: group_by
         type: array
         required: false
-        description: >
-          Columns to group results by. Defaults to standard investigation
-          dimensions from the config for the given table.
+        description: Columns to group by. Leave it out to use the table's defaults.
     implementation: app.skills.data_availability.tools:check_data_availability

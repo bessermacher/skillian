@@ -13,7 +13,7 @@ class CustomOpenAIProvider:
     api_key: str
     base_url: str
     model: str
-    temperature: float = 0.1
+    temperature: float | None = None
     max_tokens: int = 4096
     timeout: int = 60
     max_retries: int = 3
@@ -24,7 +24,7 @@ class CustomOpenAIProvider:
             api_key=self.api_key,
             base_url=self.base_url,
             model=self.model,
-            temperature=self.temperature,
+            temperature=0.1 if self.temperature is None else self.temperature,
             max_tokens=self.max_tokens,
             timeout=self.timeout,
             max_retries=self.max_retries,

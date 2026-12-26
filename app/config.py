@@ -14,39 +14,43 @@ class Settings(BaseSettings):
         env_file=".env",
         env_file_encoding="utf-8",
         case_sensitive=False,
+        extra="ignore",  # an old .env can still hold removed settings
     )
 
     # Application
     env: Literal["development", "staging", "production"] = "development"
-    debug: bool = True
+    debug: bool = False  # logs SQL and financial data, so keep it off outside development
     app_name: str = "Skillian"
     app_version: str = "0.1.0"
 
     # API
     api_host: str = "0.0.0.0"
     api_port: int = 8000
+    api_key: str | None = None  # clients send it as "Authorization: Bearer <key>"
 
     # LLM Provider
-    llm_provider: Literal["ollama", "anthropic", "openai", "custom_openai"] = "ollama"
-    llm_temperature: float = 0.1
+    llm_provider: Literal["ollama", "anthropic", "openai", "custom_openai", "scripted"] = (
+        "ollama"  # "scripted" is a stand-in for demos without an AI model
+    )
+    llm_temperature: float | None = None  # None = provider default. Not used for Anthropic.
     llm_timeout: float = 120.0  # seconds for LLM call timeout
-    tool_timeout: float = 60.0  # seconds for individual tool execution timeout
+    # An investigation runs up to two queries in sequence, so this must be more than
+    # 2 x datasphere_timeout. Otherwise a slow query loses the whole result.
+    tool_timeout: float = 150.0
     max_iterations: int = 15  # max agent loop iterations
-
-    # Embedding model override (None = provider default)
-    embedding_model: str | None = None
 
     # Ollama
     ollama_base_url: str = "http://localhost:11434"
-    ollama_model: str = "llama3.2"
+    ollama_model: str = "qwen2.5:14b"
 
     # Anthropic (for production)
     anthropic_api_key: str | None = None
-    anthropic_model: str = "claude-sonnet-4-20250514"
+    anthropic_model: str = "claude-sonnet-5-6"
+    anthropic_effort: Literal["low", "medium", "high", "xhigh", "max"] = "medium"
 
     # OpenAI (optional)
     openai_api_key: str | None = None
-    openai_model: str = "gpt-4o"
+    openai_model: str = "gpt-6-luna"
 
     # Custom OpenAI-compatible provider
     custom_openai_api_key: str | None = None
@@ -55,14 +59,11 @@ class Settings(BaseSettings):
     custom_openai_timeout: int = 60
     custom_openai_max_retries: int = 3
 
-    # Vector Store (uses database_url for pgvector)
-    vector_collection_name: str = "skillian_knowledge"
+    # Stores chat sessions. For PostgreSQL: postgresql+asyncpg://user:password@host:5432/db
+    database_url: str = "sqlite+aiosqlite:///skillian.db"
 
-    # Database
-    database_url: str = "postgresql+asyncpg://skillian:skillian@localhost:5432/skillian"
-
-    # Business Database (SAP BW data) — leave empty to disable
-    business_database_url: str = ""
+    # Use invented offline data instead of Datasphere
+    demo_mode: bool = False
 
     # SAP Datasphere (hdbcli)
     datasphere_host: str | None = None
@@ -111,6 +112,17 @@ class Settings(BaseSettings):
             raise ValueError(
                 "DATASPHERE_USER and DATASPHERE_PASSWORD are required when DATASPHERE_HOST is set"
             )
+        return self
+
+    @model_validator(mode="after")
+    def validate_production_config(self) -> Self:
+        """Refuse to start an open or fake-data production instance."""
+        if self.is_production and not self.api_key:
+            raise ValueError("API_KEY is required when ENV=production")
+        if self.is_production and self.demo_mode:
+            raise ValueError("DEMO_MODE cannot be used when ENV=production")
+        if self.is_production and self.llm_provider == "scripted":
+            raise ValueError("LLM_PROVIDER=scripted cannot be used when ENV=production")
         return self
 
 

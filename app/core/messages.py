@@ -23,7 +23,8 @@ class Message:
     """A message in the conversation."""
 
     role: MessageRole
-    content: str
+    # Text, or a list of provider content blocks (e.g. Claude thinking blocks)
+    content: str | list[Any]
     tool_call_id: str | None = None
     tool_calls: list[dict[str, Any]] | None = None
 
@@ -36,7 +37,7 @@ class Message:
         return cls(role=MessageRole.USER, content=content)
 
     @classmethod
-    def assistant(cls, content: str, tool_calls: list[dict] | None = None) -> "Message":
+    def assistant(cls, content: str | list[Any], tool_calls: list[dict] | None = None) -> "Message":
         return cls(role=MessageRole.ASSISTANT, content=content, tool_calls=tool_calls)
 
     @classmethod
@@ -62,7 +63,7 @@ class Conversation:
         """Add a user message."""
         self.add(Message.user(content))
 
-    def add_assistant(self, content: str, tool_calls: list[dict] | None = None) -> None:
+    def add_assistant(self, content: str | list[Any], tool_calls: list[dict] | None = None) -> None:
         """Add an assistant message."""
         self.add(Message.assistant(content, tool_calls))
 

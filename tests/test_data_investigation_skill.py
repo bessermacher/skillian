@@ -1,349 +1,132 @@
-"""Tests for data_investigation skill."""
+"""Tests for the data_investigation skill, one per branch of the decision tree."""
 
 from pathlib import Path
-from unittest.mock import MagicMock
 
 import pytest
+import yaml
+from pydantic import ValidationError
 
+from app.connectors.fixture import FixtureConnector
 from app.core.skill_loader import SkillLoader
-from app.skills import common as skills_common
-from app.skills.data_investigation import tools as investigation_tools
+from app.skills.common import FISCAL_PERIOD_PATTERN, get_source_config
+from app.skills.data_investigation.tools import run_investigation
 
-# --- Fixtures ---
-
-
-@pytest.fixture
-def mock_connector():
-    """Mock Datasphere connector."""
-    connector = MagicMock()
-    connector.space = "TEST_SPACE"
-    return connector
+REPORTING, FORECAST = "CV_ZBC_AA61", "CV_ZBC_AA62"
+MART, OWNERSHIP = "CV_ZFI_AA01", "CV_ZBC_AA08Z"
 
 
-@pytest.fixture
-def skill_loader(mock_connector):
-    """Create skill loader with mock connector."""
-    return SkillLoader(
-        skills_dir=Path("app/skills"),
-        connector_factory={"datasphere": mock_connector},
+class TestOutcomes:
+    @pytest.mark.parametrize(
+        ("company", "period", "version", "outcome", "tables"),
+        [
+            ("1110", "2024012", "001", "data_present", [REPORTING]),
+            ("1110", "2024012", "021", "data_present", [FORECAST]),
+            ("1110", "2024012", "003", "reporting_load_missing", [REPORTING, MART]),
+            ("2200", "2025001", "001", "not_in_scope", [REPORTING, OWNERSHIP]),
+            ("3300", "2025001", "001", "consolidation_incomplete", [REPORTING, OWNERSHIP]),
+            ("4400", "2025001", "001", "reporting_load_missing", [REPORTING, MART]),
+            ("5500", "2025001", "001", "upstream_missing", [REPORTING, MART]),
+            ("6600", "2025001", "001", "data_nets_to_zero", [REPORTING]),
+            ("7700", "2025001", "001", "non_standard_scope", [REPORTING]),
+        ],
     )
+    async def test_branch(self, fixture_connector, company, period, version, outcome, tables):
+        result = await run_investigation(company, period, version, connector=fixture_connector)
+
+        assert result["outcome"] == outcome
+        assert [e["table"] for e in result["evidence"]] == tables
+        assert result["conclusion"]
+        assert result["recommended_actions"]
 
 
-@pytest.fixture
-def skill(skill_loader):
-    """Load the data_investigation skill."""
-    return skill_loader.load_skill("data_investigation")
+class TestOutages:
+    """A failed query must never turn into a root cause."""
+
+    @pytest.mark.parametrize(
+        ("company", "failing"),
+        [("1110", REPORTING), ("4400", MART), ("5500", MART), ("2200", OWNERSHIP)],
+    )
+    async def test_failed_query_is_inconclusive(self, company, failing):
+        connector = FixtureConnector.from_yaml(failing_tables={failing})
+        result = await run_investigation(company, "2025001", connector=connector)
+
+        assert result["outcome"] == "inconclusive"
+        assert f"Could not query {failing}" in result["conclusion"]
+        assert result["evidence"][-1]["status"] == "check_failed"
+        assert result["evidence"][-1]["error"]
 
 
-@pytest.fixture(autouse=True)
-def reset_investigation_state():
-    """Reset investigation state between tests.
+class TestFilters:
+    async def test_requested_version_is_queried_and_reported(self, fixture_connector):
+        result = await run_investigation("1110", "2024012", "002", connector=fixture_connector)
 
-    _current_investigation is now a ContextVar; use .set() to reset it.
-    """
-    investigation_tools._current_investigation.set(None)
-    skills_common._connector = None
-    yield
-    investigation_tools._current_investigation.set(None)
-    skills_common._connector = None
+        assert result["version_name"] == "Actuals at last year budget rate"
+        assert result["filters_applied"]["ZVERSION"] == "002"
+        assert {g["ZVERSION"] for g in result["evidence"][0]["details"]} == {"002"}
 
+    async def test_default_group_account_is_reported(self, fixture_connector):
+        result = await run_investigation("1110", "2024012", connector=fixture_connector)
+        assert result["filters_applied"]["ZGRPACCT"] == "0000031100"
 
-# --- Skill Loading Tests ---
-
-
-class TestDataInvestigationSkill:
-    def test_skill_name(self, skill):
-        assert skill.name == "data-investigation"
-
-    def test_skill_description(self, skill):
-        assert "investigation" in skill.description.lower()
-
-    def test_skill_has_tools(self, skill):
-        assert len(skill.tools) == 3
-
-    def test_tool_names(self, skill):
-        tool_names = [t.name for t in skill.tools]
-        assert "start_investigation" in tool_names
-        assert "record_finding" in tool_names
-        assert "get_investigation_summary" in tool_names
-
-    def test_system_prompt_contains_playbook(self, skill):
-        assert "playbook" in skill.system_prompt.lower()
-
-    def test_system_prompt_contains_versions(self, skill):
-        assert "001" in skill.system_prompt
-        assert "021" in skill.system_prompt
-
-    def test_connector_type(self, skill):
-        assert skill.connector_type == "datasphere"
-
-    def test_knowledge_paths(self, skill):
-        assert len(skill.knowledge_paths) > 0
-
-
-# --- Tool Function Tests ---
-
-
-class TestStartInvestigation:
-    def test_start_creates_investigation(self):
-        result = investigation_tools.start_investigation(
-            problem_description="No actual data for CoCd 1110 in Dec 2024",
+    async def test_group_account_is_padded(self, fixture_connector):
+        result = await run_investigation(
+            "9900", "2025001", group_account="41100", connector=fixture_connector
         )
+        assert result["outcome"] == "data_present"
+        assert result["filters_applied"]["ZGRPACCT"] == "0000041100"
 
-        assert result["status"] == "started"
-        assert "investigation_id" in result
-        assert result["investigation_id"].startswith("inv_")
 
-    def test_start_returns_next_step(self):
-        result = investigation_tools.start_investigation(
-            problem_description="Missing data",
-            company_code="1110",
-            fiscal_period="2024012",
-            version="001",
+class TestToolSchema:
+    @pytest.fixture
+    def tools(self, fixture_connector):
+        loader = SkillLoader(Path("app/skills"), {"datasphere": fixture_connector})
+        return {t.name: t for skill in loader.load_all_skills() for t in skill.tools}
+
+    def test_all_tools_load(self, tools):
+        assert set(tools) == {"run_investigation", "check_data_availability", "check_ownership"}
+
+    @pytest.mark.parametrize(
+        "args",
+        [
+            {},
+            {"company_code": "1110"},
+            {"fiscal_period": "2024012"},
+            {"company_code": "", "fiscal_period": "2024012"},
+            {"company_code": "1110", "fiscal_period": "2024-12"},
+            {"company_code": "1110", "fiscal_period": "2024012", "version": "Forecast"},
+            {"company_code": "1110", "fiscal_period": "2024012", "zversion": "021"},
+        ],
+    )
+    async def test_incomplete_or_unknown_input_is_rejected(self, tools, fixture_connector, args):
+        with pytest.raises(ValidationError):
+            await tools["run_investigation"].aexecute(**args)
+        assert fixture_connector.queries == []
+
+    async def test_numeric_company_code_is_accepted(self, tools):
+        result = await tools["run_investigation"].aexecute(company_code=1110, fiscal_period=2024012)
+        assert result["outcome"] == "data_present"
+
+    async def test_filter_list_is_rejected_instead_of_dropped(self, tools, fixture_connector):
+        """Dropping the filters would run the query unfiltered."""
+        with pytest.raises(ValidationError):
+            await tools["check_data_availability"].aexecute(
+                table=REPORTING, filters=[{"ZCOMPCODE": "1110"}]
+            )
+        assert fixture_connector.queries == []
+
+    def test_schemas_match_the_source_config(self):
+        """tools.yaml repeats codes and table names for the model. Keep them in step."""
+
+        def parameters(skill):
+            tool = yaml.safe_load(Path(f"app/skills/{skill}/tools.yaml").read_text())["tools"][0]
+            return {p["name"]: p for p in tool["parameters"]}
+
+        config = get_source_config()
+        investigation = parameters("data_investigation")
+        report = config.reports["consolidation_management"]
+        assert investigation["version"]["enum"] == [v.code for v in report.versions]
+        assert investigation["fiscal_period"]["pattern"] == FISCAL_PERIOD_PATTERN
+        assert parameters("ownership_check")["fiscal_period"]["pattern"] == FISCAL_PERIOD_PATTERN
+        assert (
+            sorted(parameters("data_availability")["table"]["enum"]) == config.get_all_table_names()
         )
-
-        assert result["next_step"]["table"] == "CV_ZBC_AA61"
-        assert result["next_step"]["filters"]["ZCOMPCODE"] == "1110"
-        assert result["next_step"]["filters"]["FISCPER"] == "2024012"
-
-    def test_start_forecast_version_uses_aa62(self):
-        result = investigation_tools.start_investigation(
-            problem_description="Missing forecast data",
-            company_code="2200",
-            fiscal_period="2025006",
-            version="021",
-        )
-
-        assert result["next_step"]["table"] == "CV_ZBC_AA62"
-
-    def test_start_defaults_to_version_001(self):
-        result = investigation_tools.start_investigation(
-            problem_description="Missing data",
-            company_code="1110",
-            fiscal_period="2024012",
-        )
-
-        assert result["next_step"]["table"] == "CV_ZBC_AA61"
-
-    def test_start_blocks_when_investigation_in_progress(self):
-        result1 = investigation_tools.start_investigation(
-            problem_description="First investigation",
-            company_code="1110",
-            fiscal_period="2024012",
-        )
-        assert result1["status"] == "started"
-
-        # Second call should be blocked
-        result2 = investigation_tools.start_investigation(
-            problem_description="Second investigation",
-        )
-        assert "error" in result2
-        assert result2["investigation_id"] == result1["investigation_id"]
-        assert "check_data_availability" in result2["instruction"]
-        assert result2["next_step"]["table"] == "CV_ZBC_AA61"
-        assert result2["next_step"]["filters"]["ZCOMPCODE"] == "1110"
-
-        # Current investigation should still be the first one
-        summary = investigation_tools.get_investigation_summary()
-        assert summary["problem_description"] == "First investigation"
-
-    def test_start_with_connector(self, mock_connector):
-        result = investigation_tools.start_investigation(
-            problem_description="Test",
-            connector=mock_connector,
-        )
-        assert result["status"] == "started"
-
-
-class TestRecordFinding:
-    def test_record_requires_active_investigation(self):
-        result = investigation_tools.record_finding(
-            step_name="Step 1",
-            result_summary="Some result",
-            conclusion="Some conclusion",
-        )
-
-        assert "error" in result
-
-    def test_record_finding_success(self):
-        investigation_tools.start_investigation(
-            problem_description="Test investigation",
-        )
-
-        result = investigation_tools.record_finding(
-            step_name="Check reporting table",
-            result_summary="No data found in CV_ZBC_AA61",
-            conclusion="Data is missing from reporting. Need to check BPC engine.",
-            tool_used="check_data_availability",
-            status="needs_further_check",
-        )
-
-        assert result["recorded"] is True
-        assert result["step_number"] == 1
-        assert result["step_name"] == "Check reporting table"
-        assert result["total_findings"] == 1
-
-    def test_record_multiple_findings(self):
-        investigation_tools.start_investigation(
-            problem_description="Test investigation",
-        )
-
-        investigation_tools.record_finding(
-            step_name="Step 1",
-            result_summary="Result 1",
-            conclusion="Conclusion 1",
-        )
-        investigation_tools.record_finding(
-            step_name="Step 2",
-            result_summary="Result 2",
-            conclusion="Conclusion 2",
-        )
-        result = investigation_tools.record_finding(
-            step_name="Step 3",
-            result_summary="Result 3",
-            conclusion="Conclusion 3",
-        )
-
-        assert result["step_number"] == 3
-        assert result["total_findings"] == 3
-
-    def test_record_finding_default_status(self):
-        investigation_tools.start_investigation(
-            problem_description="Test investigation",
-        )
-
-        investigation_tools.record_finding(
-            step_name="Step 1",
-            result_summary="Result",
-            conclusion="Conclusion",
-        )
-
-        summary = investigation_tools.get_investigation_summary()
-        assert summary["findings"][0]["status"] == "needs_further_check"
-
-    def test_record_finding_custom_status(self):
-        investigation_tools.start_investigation(
-            problem_description="Test investigation",
-        )
-
-        investigation_tools.record_finding(
-            step_name="Step 1",
-            result_summary="Found the problem",
-            conclusion="Data is missing",
-            status="issue_found",
-        )
-
-        summary = investigation_tools.get_investigation_summary()
-        assert summary["findings"][0]["status"] == "issue_found"
-
-
-class TestGetInvestigationSummary:
-    def test_no_active_investigation(self):
-        result = investigation_tools.get_investigation_summary()
-        assert "error" in result
-
-    def test_empty_investigation(self):
-        investigation_tools.start_investigation(
-            problem_description="Test investigation",
-        )
-
-        result = investigation_tools.get_investigation_summary()
-        assert result["status"] == "investigation_in_progress"
-        assert result["total_findings"] == 0
-        assert result["findings"] == []
-
-    def test_investigation_with_issues(self):
-        investigation_tools.start_investigation(
-            problem_description="Test investigation",
-        )
-        investigation_tools.record_finding(
-            step_name="Step 1",
-            result_summary="Problem found",
-            conclusion="Data missing",
-            status="issue_found",
-        )
-
-        result = investigation_tools.get_investigation_summary()
-        assert result["status"] == "issues_identified"
-
-    def test_investigation_all_normal(self):
-        investigation_tools.start_investigation(
-            problem_description="Test investigation",
-        )
-        investigation_tools.record_finding(
-            step_name="Step 1",
-            result_summary="Data present",
-            conclusion="All good",
-            status="normal",
-        )
-        investigation_tools.record_finding(
-            step_name="Step 2",
-            result_summary="Data matches",
-            conclusion="All good",
-            status="normal",
-        )
-
-        result = investigation_tools.get_investigation_summary()
-        assert result["status"] == "no_issues_found"
-
-    def test_investigation_mixed_status(self):
-        investigation_tools.start_investigation(
-            problem_description="Test investigation",
-        )
-        investigation_tools.record_finding(
-            step_name="Step 1",
-            result_summary="Data present",
-            conclusion="OK",
-            status="normal",
-        )
-        investigation_tools.record_finding(
-            step_name="Step 2",
-            result_summary="Checking next",
-            conclusion="Need more info",
-            status="needs_further_check",
-        )
-
-        result = investigation_tools.get_investigation_summary()
-        assert result["status"] == "investigation_in_progress"
-
-    def test_full_investigation_flow(self):
-        """Test a complete investigation matching the CM playbook."""
-        # Start
-        start_result = investigation_tools.start_investigation(
-            problem_description="No actual data for CoCd 1110 in Dec 2024",
-            report_name="Consolidated Management PnL",
-            company_code="1110",
-            fiscal_period="2024012",
-        )
-        assert start_result["status"] == "started"
-
-        # Step 1: Check reporting table
-        investigation_tools.record_finding(
-            step_name="Check reporting table",
-            tool_used="check_data_availability",
-            result_summary="No data found in CV_ZBC_AA61 for CoCd 1110, period 2024012",
-            conclusion="Data is missing from reporting table. Checking BPC engine next.",
-            status="needs_further_check",
-        )
-
-        # Step 2B: Check BPC mart
-        investigation_tools.record_finding(
-            step_name="Check BPC mart",
-            tool_used="check_data_availability",
-            result_summary="Data found in CV_ZFI_AA01 with 15 rows",
-            conclusion="Data exists in BPC mart but not in reporting. "
-            "Reporting data load likely not triggered.",
-            status="issue_found",
-        )
-
-        # Get summary
-        summary = investigation_tools.get_investigation_summary()
-
-        assert summary["status"] == "issues_identified"
-        assert summary["total_findings"] == 2
-        assert summary["context"]["company_code"] == "1110"
-        assert summary["context"]["fiscal_period"] == "2024012"
-        assert summary["findings"][0]["step_name"] == "Check reporting table"
-        assert summary["findings"][1]["step_name"] == "Check BPC mart"
-        assert summary["findings"][0]["step_number"] == 1
-        assert summary["findings"][1]["step_number"] == 2

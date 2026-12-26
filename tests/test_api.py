@@ -6,6 +6,16 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from fastapi.testclient import TestClient
 
+from app.api.routes import _failure_message
+from app.api.sessions import SessionStore
+from app.config import Settings, get_settings
+from app.dependencies import (
+    get_datasphere_connector,
+    get_llm_provider,
+    get_session_store,
+    get_skill_loader,
+    get_skill_registry,
+)
 from main import app
 
 # Base API path
@@ -220,73 +230,107 @@ class TestListSessionsEndpoint:
             app.dependency_overrides.pop(get_session_store, None)
 
 
-class TestSessionEndpoints:
-    @pytest.mark.integration
-    def test_create_session(self, client):
-        from app.dependencies import get_agent
+class TestDemo:
+    """The whole program on offline data, with the scripted stand-in for a model."""
 
-        mock_agent = MagicMock()
-        mock_response = MagicMock()
-        mock_response.content = "Hello!"
-        mock_response.tool_calls_made = []
-        mock_response.finished = True
-        mock_agent.process = AsyncMock(return_value=mock_response)
+    @pytest.fixture
+    def demo_client(self, monkeypatch):
+        cached = (get_settings, get_llm_provider, get_datasphere_connector)
+        cached += (get_skill_loader, get_skill_registry)
+        monkeypatch.setenv("DEMO_MODE", "true")
+        monkeypatch.setenv("LLM_PROVIDER", "scripted")
+        for function in cached:
+            function.cache_clear()
+        with TestClient(app) as client:
+            yield client
+        for function in cached:
+            function.cache_clear()
 
-        # Use FastAPI's dependency override
-        app.dependency_overrides[get_agent] = lambda: mock_agent
+    def test_conversation_is_stored_resumed_and_deleted(self, demo_client):
+        def ask(message, session_id=None):
+            payload = {"message": message, "session_id": session_id}
+            return demo_client.post(f"{API_V1}/chat", json=payload).json()
 
-        try:
-            response = client.post(
-                f"{API_V1}/sessions",
-                json={"message": "Start conversation"},
-            )
+        first = ask("No data for company 2200")
+        assert "Which period" in first["response"]
+        second = ask("January 2025", first["session_id"])
+        assert second["session_id"] == first["session_id"]
+        assert "no ownership record" in second["response"]
 
-            assert response.status_code == 200
-            data = response.json()
-            assert "session_id" in data
-            assert data["session_id"] is not None
-        finally:
-            app.dependency_overrides.pop(get_agent, None)
+        listed = demo_client.get(f"{API_V1}/sessions").json()["sessions"]
+        assert [(s["session_id"], s["message_count"]) for s in listed] == [(first["session_id"], 2)]
+        url = f"{API_V1}/sessions/{first['session_id']}"
+        assert demo_client.delete(url).status_code == 200
+        assert demo_client.post(f"{url}/chat", json={"message": "Hi"}).status_code == 404
 
-    @pytest.mark.integration
-    def test_list_sessions(self, client):
-        response = client.get(f"{API_V1}/sessions")
+    def test_health_shows_that_nothing_is_real(self, demo_client):
+        health = demo_client.get(f"{API_V1}/health").json()
+        assert health["demo_mode"] is True
+        assert health["llm_provider"] == "scripted"
+
+
+class TestFailureMessage:
+    @pytest.mark.parametrize(
+        ("status", "text", "expected"),
+        [
+            (400, "Your credit balance is too low to access the Anthropic API.", "no credit left"),
+            (401, "invalid x-api-key", "rejected the API key"),
+            (404, "model: claude-old", "does not know the configured model"),
+            (429, "rate_limit_error", "rate limit"),
+            (500, "secret detail", "Please try again"),
+        ],
+    )
+    def test_names_causes_the_user_can_fix(self, status, text, expected):
+        error = Exception(text)
+        error.status_code = status
+        message = _failure_message(error)
+        assert expected in message
+        assert text not in message
+
+
+class TestAuthentication:
+    @pytest.fixture
+    def settings(self, monkeypatch):
+        settings = Settings(api_key="secret")
+        monkeypatch.setattr("app.dependencies.get_settings", lambda: settings)
+
+    @pytest.mark.parametrize(
+        ("method", "path"),
+        [
+            ("GET", "/sessions"),
+            ("DELETE", "/sessions/x"),
+            ("GET", "/skills"),
+            ("POST", "/chat"),
+            ("POST", "/chat/stream"),
+            ("POST", "/sessions"),
+            ("POST", "/sessions/x/chat"),
+        ],
+    )
+    @pytest.mark.parametrize("headers", [{}, {"Authorization": "Bearer wrong"}])
+    def test_rejected_without_the_key(self, client, settings, method, path, headers):
+        response = client.request(method, f"{API_V1}{path}", headers=headers)
+        assert response.status_code == 401
+
+    def test_accepted_with_the_key(self, client, settings):
+        response = client.get(f"{API_V1}/skills", headers={"Authorization": "Bearer secret"})
         assert response.status_code == 200
-        data = response.json()
-        assert "sessions" in data
 
-    @pytest.mark.integration
-    def test_session_not_found(self, client):
-        response = client.post(
-            f"{API_V1}/sessions/nonexistent-id/chat",
-            json={"message": "Hello"},
-        )
-        assert response.status_code == 404
+    def test_health_stays_open(self, client, settings):
+        assert client.get(f"{API_V1}/health").status_code == 200
 
 
-class TestKnowledgeEndpoints:
-    @pytest.mark.integration
-    def test_search_knowledge(self, client):
-        # Note: This may fail if embeddings aren't available
-        # In CI, mock the RAG manager
-        response = client.post(
-            f"{API_V1}/knowledge/search",
-            json={"query": "budget analysis", "k": 2},
-        )
+def test_stream_error_does_not_leak_details(client):
+    async def fail(_message):
+        raise RuntimeError("password=hunter2")
+        yield
 
-        # Accept either success or service unavailable
-        assert response.status_code in [200, 500]
+    store = MagicMock(spec=SessionStore)
+    store.create = AsyncMock(return_value=MagicMock(agent=MagicMock(process_stream=fail)))
+    app.dependency_overrides[get_session_store] = lambda: store
+    try:
+        response = client.post(f"{API_V1}/chat/stream", json={"message": "Hello"})
+    finally:
+        app.dependency_overrides.pop(get_session_store, None)
 
-    @pytest.mark.integration
-    def test_search_validation(self, client):
-        response = client.post(
-            f"{API_V1}/knowledge/search",
-            json={"query": "", "k": 2},
-        )
-        assert response.status_code == 422  # Validation error
-
-        response = client.post(
-            f"{API_V1}/knowledge/search",
-            json={"query": "test", "k": 100},  # k too high
-        )
-        assert response.status_code == 422
+    assert "event: error" in response.text
+    assert "hunter2" not in response.text

@@ -76,14 +76,6 @@ class TestSkillProtocol:
         names = skill.get_tool_names()
         assert names == ["dummy_tool"]
 
-    def test_knowledge_paths_default_empty(self):
-        skill = ConfiguredSkill(
-            name="test_skill",
-            description="A test skill",
-            system_prompt="You are a test assistant.",
-        )
-        assert skill.knowledge_paths == []
-
     def test_repr(self):
         skill = ConfiguredSkill(
             name="test_skill",

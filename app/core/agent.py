@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import re
 import time
 from collections.abc import AsyncGenerator
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import (
@@ -19,32 +20,48 @@ from langchain_core.messages import (
     SystemMessage,
     ToolMessage,
 )
+from pydantic import ValidationError
 
 from app.core.messages import Conversation, Message, MessageRole
-from app.core.playbook import InvestigationPlaybook
 from app.core.registry import SkillRegistry
-
-if TYPE_CHECKING:
-    from app.rag import RAGManager
 
 logger = logging.getLogger(__name__)
 
+_BASE_PROMPT = """\
+# Role
+
+You are Skillian, an assistant that diagnoses SAP BW data issues for finance users.
+
+# Instructions
+
+- Use the tools for any question about actual data. Answer general SAP questions directly.
+- Run all the checks you need before answering, without asking the user to confirm each step.
+- If the company code, the fiscal period or its year is missing, ask for it. Do not guess it.
+- If a tool rejects an argument, correct it from what the user said, or ask.
+
+# Accuracy
+
+- Take every number, scope and status in the answer from a tool result, unchanged.
+- A failed or timed-out check says nothing about the data. Say what could not be checked, and do
+  not report the data as missing.
+- State the filters that were applied, including defaults the user did not ask for.
+
+# Output Format
+
+Present the result of an investigation like this:
+
+**Problem:** the reported issue in one sentence.
+
+**Findings:** a numbered list of what each check found, with exact values.
+
+**Root Cause:** the conclusion, or "Undetermined" if the investigation was inconclusive.
+
+**Recommended Actions:** the next steps for the user.
+"""
+
 _TOOL_CALL_NUDGE = (
-    "You appear to have described tool calls in your text response instead of "
-    "invoking them. Do NOT output tool call JSON as text. You MUST use the "
-    "proper tool calling mechanism to invoke tools. Please proceed with the "
-    "investigation by making the actual tool calls now."
-)
-
-_CONTINUE_NUDGE = (
-    "You described what you intend to do instead of actually doing it. "
-    "Do NOT explain or narrate — call the tool NOW. "
-    "Use the structured tool calling mechanism to invoke the next tool."
-)
-
-_INVESTIGATION_NUDGE_PREFIX = (
-    "Do NOT start a new investigation — continue the current one. "
-    "Do NOT respond with text until the workflow is complete. "
+    "You wrote a tool call as text, so it did not run. Make the call with the tool calling "
+    "mechanism instead."
 )
 
 
@@ -67,6 +84,9 @@ class Agent:
     3. Executes tool calls when requested by LLM
     4. Returns responses to the user
 
+    The conversation is append-only. Current Claude models reject a request whose earlier
+    messages, system prompt or tools changed after they produced a thinking block.
+
     Example:
         agent = Agent(chat_model, registry)
         response = await agent.process("What's the budget for CC-1001?")
@@ -79,8 +99,8 @@ class Agent:
         registry: SkillRegistry,
         max_iterations: int = 15,
         llm_timeout: float = 120.0,
-        tool_timeout: float = 60.0,
-        rag_manager: RAGManager | None = None,
+        tool_timeout: float = 150.0,
+        model_name: str = "",
     ):
         """Initialize the agent.
 
@@ -90,13 +110,12 @@ class Agent:
             max_iterations: Maximum tool call iterations to prevent loops.
             llm_timeout: Timeout in seconds for each LLM call.
             tool_timeout: Timeout in seconds for each tool execution.
-            rag_manager: Optional RAG manager for context retrieval.
+            model_name: Provider and model, used to tell if a stored session still fits.
         """
         self.registry = registry
         self.max_iterations = max_iterations
         self.llm_timeout = llm_timeout
         self.tool_timeout = tool_timeout
-        self._rag_manager = rag_manager
         self.conversation = Conversation()
 
         # Cache tool names for O(1) lookups
@@ -104,91 +123,23 @@ class Agent:
         self._tool_names: frozenset[str] = frozenset(t.name for t in tools)
 
         # Bind tools to the model
-        if tools:
-            langchain_tools = [t.to_langchain_tool() for t in tools]
-            self.model = chat_model.bind_tools(langchain_tools)
-        else:
-            self.model = chat_model
+        langchain_tools = [t.to_langchain_tool() for t in tools]
+        self.model = chat_model.bind_tools(langchain_tools) if tools else chat_model
 
-        # Investigation playbook for deterministic auto-chaining
-        self._playbook = InvestigationPlaybook()
+        system_prompt = self._build_system_prompt()
+        self.conversation.add(Message.system(system_prompt))
 
-        # Set up system prompt
-        self._setup_system_prompt()
+        # Identifies the setup a conversation was created with. A stored conversation can
+        # only be continued with the same model, prompt and tools.
+        setup = json.dumps([model_name, system_prompt, langchain_tools], sort_keys=True)
+        self.fingerprint = hashlib.sha256(setup.encode()).hexdigest()[:16]
 
-    def _setup_system_prompt(self) -> None:
-        """Set up the system prompt with skill context."""
-        base_prompt = """\
-# Role
-
-You are Skillian, an AI assistant specialized in diagnosing SAP BW data issues.
-
-# Instructions
-
-You have access to tools that can query SAP BW data. Use these tools to help users:
-- Analyze financial data (cost centers, profit centers, budgets)
-- Investigate data discrepancies
-- Generate reports and summaries
-
-When asked about data, use the appropriate tools to fetch real information.
-Be concise and accurate in your responses.
-
-# Tool Usage Rules
-
-- Always proceed with the full diagnostic autonomously. Do NOT ask the user for \
-confirmation between steps.
-- Call all necessary tools in sequence and present the final findings when done.
-- When investigating data issues, you MUST execute every playbook step by calling \
-the appropriate tools. Do NOT stop after a single tool call to summarize or \
-explain — complete the entire investigation workflow via tool calls first, then \
-present the final summary as text.
-- If unsure about a parameter value, use your tools to gather information rather \
-than guessing.
-
-# Reasoning
-
-Before each tool call, briefly consider:
-- Whether all required parameters are available from the user's query or previous tool results
-- Which tool is the correct next step in the workflow
-
-After each tool result, reflect on what the result means before proceeding to \
-the next step.
-
-# Guardrails
-
-- NEVER fabricate filter values (company codes, periods, versions). Use only \
-values from the user's query or previous tool results.
-- NEVER call check_data_availability without specifying a table name.
-- If the user's request is ambiguous about which company code, period, or version, \
-ask for clarification before starting an investigation.
-- Do NOT call start_investigation for questions that are not about data issues \
-(e.g., general SAP questions, explanations of terminology).
-- If a tool returns an error, report it clearly to the user — do NOT retry with \
-made-up parameters.
-
-# Output Format
-
-When presenting investigation results, use this structure:
-
-**Problem:** One-sentence description of the reported issue.
-
-**Findings:**
-1. [NORMAL|ISSUE|CHECK] Finding description with exact values from tool results.
-2. ...
-
-**Root Cause:** Identified root cause, or "Undetermined — further investigation needed."
-
-**Recommended Actions:**
-- Specific next steps for the user.
-"""
+    def _build_system_prompt(self) -> str:
+        """Combine the base prompt with the instructions of all skills."""
         skill_context = self.registry.get_combined_system_prompt()
-
-        if skill_context:
-            full_prompt = f"{base_prompt}\n# Skill Domains\n\n{skill_context}"
-        else:
-            full_prompt = base_prompt
-
-        self.conversation.add(Message.system(full_prompt))
+        if not skill_context:
+            return _BASE_PROMPT
+        return f"{_BASE_PROMPT}\n# Skill Domains\n\n{skill_context}"
 
     def _convert_to_langchain_messages(self) -> list[BaseMessage]:
         """Convert conversation to LangChain message format."""
@@ -230,25 +181,26 @@ When presenting investigation results, use this structure:
                 return result
             return json.dumps(result, separators=(",", ":"), default=str)
 
+        except ValidationError as e:
+            # Tell the model what to correct, without echoing pydantic internals.
+            problems = [
+                f"{'.'.join(str(part) for part in err['loc'])}: {err['msg']}" for err in e.errors()
+            ]
+            logger.warning("Tool '%s' got invalid arguments: %s", tool_name, problems)
+            return json.dumps({"error": "Invalid arguments", "problems": problems})
+
         except TimeoutError:
-            logger.error(
-                "Tool '%s' timed out after %.1fs (args: %s)",
-                tool_name,
-                self.tool_timeout,
-                tool_args,
+            logger.error("Tool '%s' timed out after %.1fs", tool_name, self.tool_timeout)
+            return json.dumps(
+                {
+                    "error": f"Tool execution timed out after {self.tool_timeout}s. "
+                    "This says nothing about whether data exists."
+                }
             )
-            return json.dumps({"error": f"Tool execution timed out after {self.tool_timeout}s"})
 
         except Exception:
-            logger.exception("Tool '%s' execution failed (args: %s)", tool_name, tool_args)
+            logger.exception("Tool '%s' execution failed", tool_name)
             return json.dumps({"error": f"Tool '{tool_name}' failed unexpectedly"})
-
-    def _mentions_tools(self, content: str) -> bool:
-        """Check if text response mentions registered tool names."""
-        if not content:
-            return False
-        content_lower = content.lower()
-        return any(tool_name in content_lower for tool_name in self._tool_names)
 
     def _looks_like_tool_calls(self, content: str) -> bool:
         """Detect if LLM response text contains tool call JSON."""
@@ -257,19 +209,6 @@ When presenting investigation results, use this structure:
         pattern = r'\{\s*"name"\s*:\s*"([^"]+)"'
         matches = re.findall(pattern, content)
         return any(match in self._tool_names for match in matches)
-
-    def _investigation_incomplete(self, tool_calls_made: list[dict[str, Any]]) -> bool:
-        """Check if an investigation was started but not completed."""
-        tools_called = {tc["tool"] for tc in tool_calls_made}
-        return (
-            "start_investigation" in tools_called
-            and "get_investigation_summary" not in tools_called
-        )
-
-    def _investigation_completed(self, tool_calls_made: list[dict[str, Any]]) -> bool:
-        """Check if an investigation workflow was fully completed."""
-        tools_called = {tc["tool"] for tc in tool_calls_made}
-        return "start_investigation" in tools_called and "get_investigation_summary" in tools_called
 
     @staticmethod
     def _extract_content(response: AIMessage) -> str:
@@ -323,25 +262,23 @@ When presenting investigation results, use this structure:
         )
         return "\n".join(parts)
 
-    def _investigation_started(self, tool_calls_made: list[dict[str, Any]]) -> bool:
-        """Check if start_investigation was called."""
-        return any(tc["tool"] == "start_investigation" for tc in tool_calls_made)
-
     def _select_nudge(
         self,
         content: str,
         response: Any,
         tool_calls_made: list[dict[str, Any]],
     ) -> str | None:
-        """Return a nudge message if the LLM needs redirection, else None."""
+        """Return a nudge message if the LLM needs redirection, else None.
+
+        These cover known failures of small local models.
+        """
         # Invalid (malformed) tool calls
-        if hasattr(response, "invalid_tool_calls") and response.invalid_tool_calls:
-            invalid_names = [tc.get("name", "unknown") for tc in response.invalid_tool_calls]
-            logger.warning("LLM made invalid tool calls: %s. Nudging.", invalid_names)
+        if invalid := getattr(response, "invalid_tool_calls", None):
+            names = ", ".join(tc.get("name") or "unknown" for tc in invalid)
+            logger.warning("LLM made invalid tool calls: %s. Nudging.", names)
             return (
-                "Your tool call(s) were malformed and could not be parsed "
-                f"(tools: {', '.join(invalid_names)}). Please retry the "
-                "tool call(s) with correct JSON arguments."
+                f"Your tool call(s) were malformed and could not be parsed (tools: {names}). "
+                "Please retry with correct JSON arguments."
             )
 
         # Tool calls written as text
@@ -349,91 +286,23 @@ When presenting investigation results, use this structure:
             logger.warning("LLM output tool-call-like text. Nudging.")
             return _TOOL_CALL_NUDGE
 
-        # Investigation started but not completed
-        if self._investigation_incomplete(tool_calls_made):
-            nudge = self._get_investigation_nudge(tool_calls_made)
-            logger.warning("Investigation incomplete. Nudging: %s", nudge)
-            return nudge
-
-        # LLM described a tool call during investigation
-        if (
-            self._investigation_started(tool_calls_made)
-            and self._mentions_tools(content)
-            and not self._investigation_completed(tool_calls_made)
-        ):
-            logger.warning("LLM mentioned tools in text during investigation. Nudging.")
-            return _CONTINUE_NUDGE
-
         # Empty content after tool calls
         if not content.strip() and tool_calls_made:
+            logger.warning("LLM returned no text after tool calls. Nudging.")
             return self._build_summarise_nudge(tool_calls_made)
 
         return None
 
-    def _get_investigation_nudge(self, tool_calls_made: list[dict[str, Any]]) -> str:
-        """Build a context-aware nudge based on investigation progress."""
-        tools_called = {tc["tool"] for tc in tool_calls_made}
-
-        if "check_data_availability" not in tools_called:
-            return (
-                _INVESTIGATION_NUDGE_PREFIX
-                + "Call check_data_availability NOW using the table and filters "
-                "from the next_step directive returned by start_investigation."
-            )
-        if "record_finding" not in tools_called:
-            return (
-                _INVESTIGATION_NUDGE_PREFIX
-                + "Call record_finding NOW to record your analysis of the "
-                "check_data_availability results."
-            )
-        return (
-            _INVESTIGATION_NUDGE_PREFIX
-            + "Call get_investigation_summary NOW to present the final results."
-        )
-
-    async def _track_tool_call(
-        self,
-        tool_name: str,
-        tool_args: dict[str, Any],
-        tool_calls_made: list[dict[str, Any]],
-        tool_timings: list[dict[str, Any]],
-    ) -> tuple[str, float]:
-        """Execute a tool, record timing and call data. Returns (result, duration)."""
-        tool_start = time.perf_counter()
-        result = await self._execute_tool(tool_name, tool_args)
-        duration = round(time.perf_counter() - tool_start, 3)
-
-        tool_timings.append({"tool": tool_name, "duration_seconds": duration})
-        tool_calls_made.append(
-            {
-                "tool": tool_name,
-                "args": tool_args,
-                "result": result,
-                "duration_seconds": duration,
-            }
-        )
-        return result, duration
-
-    async def _auto_execute_tool(
-        self,
-        tool_name: str,
-        tool_args: dict[str, Any],
-        tool_calls_made: list[dict[str, Any]],
-        tool_timings: list[dict[str, Any]],
-    ) -> str:
-        """Execute a tool as part of auto-chaining and track it."""
-        call_id = f"auto_{tool_name}_{len(tool_calls_made)}"
-
-        self.conversation.add_assistant(
-            content="",
-            tool_calls=[{"name": tool_name, "args": tool_args, "id": call_id}],
-        )
-
-        result, _ = await self._track_tool_call(tool_name, tool_args, tool_calls_made, tool_timings)
-        self.conversation.add_tool_result(result, call_id)
-
-        logger.info("Auto-chained %s", tool_name)
-        return result
+    async def _run_tool_call(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+        """Execute one tool call and return its record."""
+        start = time.perf_counter()
+        result = await self._execute_tool(name, args)
+        return {
+            "tool": name,
+            "args": args,
+            "result": result,
+            "duration_seconds": round(time.perf_counter() - start, 3),
+        }
 
     # ------------------------------------------------------------------
     # Unified event loop
@@ -449,195 +318,131 @@ When presenting investigation results, use this structure:
         The final event is always ``"done"``.
         """
         request_start = time.perf_counter()
-
-        # Inject RAG context before the user message (first query only)
-        if self._rag_manager is not None:
-            try:
-                rag_context = self._rag_manager.get_context(user_message, k=3)
-                if rag_context:
-                    self.conversation.add(
-                        Message.system(
-                            f"# Relevant Knowledge\n\n{rag_context}\n\n"
-                            "Use the above context to inform your response."
-                        )
-                    )
-            except Exception:
-                logger.warning("RAG context retrieval failed", exc_info=True)
-
         self.conversation.add_user(user_message)
 
         tool_calls_made: list[dict[str, Any]] = []
-        llm_timings: list[dict[str, Any]] = []
-        tool_timings: list[dict[str, Any]] = []
-        iterations = 0
+        llm_calls: list[dict[str, Any]] = []
 
-        def _build_timing() -> dict[str, Any]:
-            return {
+        def done(response: str, finished: bool) -> dict[str, Any]:
+            timing = {
                 "total_seconds": round(time.perf_counter() - request_start, 3),
-                "llm_calls": llm_timings,
-                "tool_calls": tool_timings,
+                "input_tokens": sum(c["input_tokens"] for c in llm_calls),
+                "output_tokens": sum(c["output_tokens"] for c in llm_calls),
+                "llm_calls": llm_calls,
+                "tool_calls": [
+                    {"tool": tc["tool"], "duration_seconds": tc["duration_seconds"]}
+                    for tc in tool_calls_made
+                ],
+            }
+            logger.info(
+                "Request done: finished=%s seconds=%.1f llm_calls=%d tools=%s "
+                "input_tokens=%d output_tokens=%d",
+                finished,
+                timing["total_seconds"],
+                len(llm_calls),
+                [tc["tool"] for tc in tool_calls_made],
+                timing["input_tokens"],
+                timing["output_tokens"],
+            )
+            return {
+                "event": "done",
+                "data": {
+                    "response": response,
+                    "tool_calls": tool_calls_made,
+                    "finished": finished,
+                    "timing": timing,
+                },
             }
 
-        # Callback for the playbook to execute tracked tools
-        async def _tracked_execute(name: str, args: dict[str, Any]) -> str:
-            return await self._auto_execute_tool(
-                name,
-                args,
-                tool_calls_made,
-                tool_timings,
-            )
-
-        while iterations < self.max_iterations:
-            iterations += 1
-
-            yield {"event": "thinking", "data": {"iteration": iterations}}
+        for iteration in range(1, self.max_iterations + 1):
+            yield {"event": "thinking", "data": {"iteration": iteration}}
 
             # --- LLM call with timeout ---
-            lc_messages = self._convert_to_langchain_messages()
             llm_start = time.perf_counter()
-
             try:
                 response = await asyncio.wait_for(
-                    self.model.ainvoke(lc_messages),
+                    self.model.ainvoke(self._convert_to_langchain_messages()),
                     timeout=self.llm_timeout,
                 )
             except TimeoutError:
                 logger.error(
-                    "LLM call timed out after %.1fs on iteration %d",
-                    self.llm_timeout,
-                    iterations,
+                    "LLM call timed out after %.1fs on iteration %d", self.llm_timeout, iteration
                 )
-                yield {
-                    "event": "done",
-                    "data": {
-                        "response": "The AI model took too long to respond. Please try again.",
-                        "tool_calls": tool_calls_made,
-                        "finished": False,
-                        "timing": _build_timing(),
-                    },
-                }
+                yield done("The AI model took too long to respond. Please try again.", False)
                 return
 
-            llm_duration = round(time.perf_counter() - llm_start, 3)
-            llm_timings.append({"iteration": iterations, "duration_seconds": llm_duration})
-
-            yield {
-                "event": "llm_response",
-                "data": {
-                    "iteration": iterations,
-                    "duration_seconds": llm_duration,
-                },
-            }
-
-            # Debug logging
-            has_tool_calls = hasattr(response, "tool_calls") and response.tool_calls
-            logger.debug(
-                "Iteration %d: content type=%s len=%d, tool_calls=%s",
-                iterations,
-                type(response.content).__name__,
-                len(response.content) if isinstance(response.content, (str, list)) else 0,
-                bool(has_tool_calls),
+            usage = getattr(response, "usage_metadata", None)
+            usage = usage if isinstance(usage, dict) else {}
+            llm_calls.append(
+                {
+                    "iteration": iteration,
+                    "duration_seconds": round(time.perf_counter() - llm_start, 3),
+                    "input_tokens": usage.get("input_tokens", 0),
+                    "output_tokens": usage.get("output_tokens", 0),
+                }
             )
+            yield {"event": "llm_response", "data": llm_calls[-1]}
+
+            # --- Declined by the provider's safety checks: run nothing from it ---
+            metadata = getattr(response, "response_metadata", None)
+            if isinstance(metadata, dict) and metadata.get("stop_reason") == "refusal":
+                logger.warning("LLM declined the request")
+                text = "The AI model declined this request. Try rephrasing the question."
+                self.conversation.add_assistant(text)
+                yield done(text, False)
+                return
 
             # --- Handle tool calls ---
-            if has_tool_calls:
+            if response.tool_calls:
                 self.conversation.add_assistant(
                     content=response.content or "",
                     tool_calls=response.tool_calls,
                 )
-
-                for tool_call in response.tool_calls:
-                    tool_name = tool_call["name"]
-                    tool_args = tool_call["args"]
-                    tool_id = tool_call["id"]
-
+                for call in response.tool_calls:
                     yield {
                         "event": "tool_call",
-                        "data": {"tool": tool_name, "args": tool_args},
+                        "data": {"tool": call["name"], "args": call["args"]},
                     }
 
-                    result, duration = await self._track_tool_call(
-                        tool_name, tool_args, tool_calls_made, tool_timings
-                    )
-                    self.conversation.add_tool_result(result, tool_id)
+                records = await asyncio.gather(
+                    *(self._run_tool_call(c["name"], c["args"]) for c in response.tool_calls)
+                )
 
+                # Every result must directly follow the message that made the calls.
+                for call, record in zip(response.tool_calls, records, strict=True):
+                    self.conversation.add_tool_result(record["result"], call["id"])
+                    tool_calls_made.append(record)
                     yield {
                         "event": "tool_result",
-                        "data": {
-                            "tool": tool_name,
-                            "result": result,
-                            "duration_seconds": duration,
-                        },
+                        "data": {k: record[k] for k in ("tool", "result", "duration_seconds")},
                     }
-
-                    # Auto-chain: run full playbook if start_investigation
-                    pre_chain_count = len(tool_calls_made)
-                    chained = await self._playbook.try_auto_chain(
-                        tool_name,
-                        result,
-                        _tracked_execute,
-                    )
-                    if chained:
-                        for rec in tool_calls_made[pre_chain_count:]:
-                            yield {
-                                "event": "tool_call",
-                                "data": {
-                                    "tool": rec["tool"],
-                                    "args": rec["args"],
-                                },
-                            }
-                            yield {
-                                "event": "tool_result",
-                                "data": {
-                                    "tool": rec["tool"],
-                                    "result": rec["result"],
-                                    "duration_seconds": rec["duration_seconds"],
-                                },
-                            }
-
                 continue
 
-            # --- No tool calls — check nudges ---
+            # --- No tool calls: check nudges ---
             content = self._extract_content(response)
-
-            if not content.strip():
-                logger.warning(
-                    "Iteration %d: empty content. additional_kwargs keys: %s",
-                    iterations,
-                    list(getattr(response, "additional_kwargs", {}).keys()),
-                )
 
             nudge = self._select_nudge(content, response, tool_calls_made)
             if nudge is not None:
-                self.conversation.add_assistant(content)
+                if content.strip():
+                    self.conversation.add_assistant(content)
                 self.conversation.add_user(nudge)
                 continue
 
+            if not content.strip():
+                logger.warning("LLM returned an empty response")
+                yield done("The AI model returned an empty response. Please try again.", False)
+                return
+
             # --- Final response ---
-            self.conversation.add_assistant(content)
+            # Store the original content. It can hold thinking blocks that Claude needs back.
+            self.conversation.add_assistant(response.content or content)
 
             yield {"event": "text_delta", "data": {"content": content}}
-            yield {
-                "event": "done",
-                "data": {
-                    "response": content,
-                    "tool_calls": tool_calls_made,
-                    "finished": True,
-                    "timing": _build_timing(),
-                },
-            }
+            yield done(content, True)
             return
 
         # Max iterations reached
-        yield {
-            "event": "done",
-            "data": {
-                "response": "I couldn't complete the request within the allowed iterations.",
-                "tool_calls": tool_calls_made,
-                "finished": False,
-                "timing": _build_timing(),
-            },
-        }
+        yield done("I couldn't complete the request within the allowed iterations.", False)
 
     # ------------------------------------------------------------------
     # Public API

@@ -6,7 +6,6 @@ This guide explains how to create skills and tools in Skillian.
 
 A **Skill** is a domain-specific capability composed of:
 - **Tools**: Callable functions the LLM can invoke
-- **Knowledge**: RAG documents for context (optional)
 - **System Prompt**: Domain-specific instructions
 
 Skills are defined using configuration files rather than Python classes, making them easy to create and modify.
@@ -20,10 +19,7 @@ app/skills/
 ├── my_skill/
 │   ├── SKILL.md        # Required: Metadata and instructions
 │   ├── tools.yaml      # Required: Tool definitions
-│   ├── tools.py        # Required: Tool implementations
-│   └── knowledge/      # Optional: RAG documents
-│       ├── concepts.md
-│       └── examples.md
+│   └── tools.py        # Required: Tool implementations
 └── _templates/         # Skill templates (ignored by loader)
     └── basic/
 ```
@@ -57,7 +53,7 @@ domain: analytics                 # Business domain
 tags:                             # For filtering/search
   - data-analysis
   - comparison
-connector: business               # Required connector type (null if none)
+connector: datasphere             # Required connector type (null if none)
 license: MIT
 ---
 ```
@@ -111,7 +107,7 @@ Assistant: First queries both periods, then uses compare tool...
 
 ### Complete Example
 
-See [app/skills/data_analyst/SKILL.md](../app/skills/data_analyst/SKILL.md) for a real example.
+See [app/skills/data_investigation/SKILL.md](../../app/skills/data_investigation/SKILL.md) for a real example.
 
 ## Step 2: Create tools.yaml
 
@@ -169,20 +165,11 @@ parameters:
         description: Filter by fiscal year
 ```
 
-### Implementation Options
+### Implementation
 
-**Option 1: Python Function**
 ```yaml
 implementation: app.skills.my_skill.tools:my_function
 ```
-
-**Option 2: Query Template** (zero-code tool)
-```yaml
-query_template: |
-  SELECT * FROM table WHERE field = '{param1}' AND year = {param2}
-```
-
-Query templates require a connector that supports `execute_sql()` or `execute()`.
 
 ### Tool Writing Best Practices
 
@@ -209,7 +196,7 @@ tools:
       Use this tool first to understand what data sources are available
       before querying or comparing them.
     parameters: []
-    implementation: app.skills.data_analyst.tools:list_sources
+    implementation: app.skills.my_skill.tools:list_sources
 
   - name: query_source
     description: |
@@ -234,7 +221,7 @@ tools:
         type: object
         required: false
         description: Filter conditions as dimension:value pairs
-    implementation: app.skills.data_analyst.tools:query_source
+    implementation: app.skills.my_skill.tools:query_source
 ```
 
 ## Step 3: Create tools.py
@@ -289,7 +276,7 @@ def list_items() -> dict[str, Any]:
 
 # Async function - I/O operations
 async def fetch_data(query: str, connector: Any = None) -> dict[str, Any]:
-    result = await connector.execute(query)
+    result = await connector.execute_sql(query)
     return {"rows": result}
 ```
 
@@ -308,7 +295,7 @@ class MySkillTools:
     async def query(self, source: str) -> dict[str, Any]:
         if source in self._cache:
             return self._cache[source]
-        result = await self._connector.execute(...)
+        result = await self._connector.execute_sql(...)
         self._cache[source] = result
         return result
 
@@ -354,20 +341,6 @@ async def compare_sources(
     }
 ```
 
-## Step 4: Add Knowledge (Optional)
-
-Create a `knowledge/` directory with Markdown files for RAG:
-
-```
-app/skills/my_skill/
-└── knowledge/
-    ├── concepts.md      # Domain concepts and terminology
-    ├── procedures.md    # Common procedures
-    └── troubleshooting.md
-```
-
-These documents are indexed and retrieved to provide context to the LLM when answering questions.
-
 ## Connectors
 
 If your skill needs a database or API connection, specify the connector type:
@@ -375,7 +348,7 @@ If your skill needs a database or API connection, specify the connector type:
 ```yaml
 # SKILL.md
 ---
-connector: business   # Uses 'business' connector from factory
+connector: datasphere   # Offline data when DEMO_MODE=true
 ---
 ```
 
@@ -383,7 +356,7 @@ The connector is injected into tool functions that have a `connector` parameter:
 
 ```python
 async def query(sql: str, connector: Any = None) -> dict:
-    return await connector.execute(sql)
+    return await connector.execute_sql(sql)
 ```
 
 Available connectors are configured in `app/dependencies.py`.
@@ -394,10 +367,10 @@ Use the CLI to validate your skill:
 
 ```bash
 # Validate SKILL.md and tools.yaml
-uv run python -m app.cli validate-skill my_skill
+uv run ./skillian skill validate my_skill
 
 # List all discovered skills
-uv run python -m app.cli list-skills
+uv run ./skillian skill list
 ```
 
 The validator checks:

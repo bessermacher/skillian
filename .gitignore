@@ -12,6 +12,13 @@ build/
 .pytest_cache/
 .coverage
 htmlcov/
+coverage_html/
+
+# Local session database
+*.db
+
+# Eval results
+evals/results/
 
 # IDEs
 .vscode/
@@ -19,5 +26,3 @@ htmlcov/
 
 # OS
 .DS_Store
-docs/2026-02-17-empty-llm-response-fix.md
-.gitignore

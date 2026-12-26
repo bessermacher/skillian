@@ -1,5 +1,6 @@
 """Shared test fixtures."""
 
+import os
 import tempfile
 from collections.abc import Generator
 from unittest.mock import AsyncMock, MagicMock
@@ -8,20 +9,38 @@ import pytest
 from fastapi.testclient import TestClient
 from pydantic import BaseModel
 
-from app.config import Settings
+from app.config import Settings, get_settings
+from app.connectors.fixture import FixtureConnector
 from app.core import SkillRegistry, Tool
+
+# Unit tests must not depend on, or connect to, whatever the developer's .env points at.
+Settings.model_config["env_file"] = None
+
+
+@pytest.fixture
+def fixture_connector() -> FixtureConnector:
+    """Offline Datasphere stand-in with the shared example data."""
+    return FixtureConnector.from_yaml()
 
 
 @pytest.fixture(autouse=True)
-def reset_db_connection():
-    """Reset database connection between tests to avoid event loop issues."""
+def reset_db_connection(monkeypatch, tmp_path):
+    """Give every test its own database, and avoid event loop issues between tests.
+
+    Set TEST_DATABASE_URL to run the session tests against PostgreSQL.
+    """
     import app.db.connection as db_conn
+
+    url = os.getenv("TEST_DATABASE_URL", f"sqlite+aiosqlite:///{tmp_path}/test.db")
+    monkeypatch.setenv("DATABASE_URL", url)
+    get_settings.cache_clear()
 
     # Reset the global state before each test
     db_conn._engine = None
     db_conn._async_session_factory = None
     yield
     # Reset again after test
+    get_settings.cache_clear()
     db_conn._engine = None
     db_conn._async_session_factory = None
 
@@ -104,10 +123,6 @@ class TestSkill:
     def system_prompt(self) -> str:
         return "You are a test assistant."
 
-    @property
-    def knowledge_paths(self) -> list[str]:
-        return []
-
     def get_tool(self, name: str) -> Tool | None:
         for tool in self._tools:
             if tool.name == name:
@@ -189,27 +204,3 @@ def temp_dir() -> Generator[str]:
     """Temporary directory for tests."""
     with tempfile.TemporaryDirectory() as tmpdir:
         yield tmpdir
-
-
-# Mock Embeddings
-
-
-class MockEmbeddings:
-    """Mock embeddings for testing without real models."""
-
-    def __init__(self, dimension: int = 384):
-        self.dimension = dimension
-
-    def embed_documents(self, texts: list[str]) -> list[list[float]]:
-        """Return mock embeddings."""
-        return [[0.1] * self.dimension for _ in texts]
-
-    def embed_query(self, text: str) -> list[float]:
-        """Return mock query embedding."""
-        return [0.1] * self.dimension
-
-
-@pytest.fixture
-def mock_embeddings() -> MockEmbeddings:
-    """Mock embeddings instance."""
-    return MockEmbeddings()

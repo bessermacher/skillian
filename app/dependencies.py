@@ -1,20 +1,20 @@
 """FastAPI dependency injection."""
 
-from collections.abc import AsyncGenerator
+import secrets
 from functools import lru_cache
 from pathlib import Path
 
-from langchain_core.language_models import BaseChatModel
+from fastapi import Depends, HTTPException
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from app.api.sessions import SessionStore
 from app.config import get_settings
 from app.connectors.datasphere import DatasphereConnector
-from app.connectors.postgres import PostgresConnector
+from app.connectors.fixture import FixtureConnector
 from app.core import Agent, SkillRegistry
 from app.core.skill_loader import SkillLoader
-from app.db.connection import get_db_session
+from app.db import get_session_factory
 from app.llm import LLMProvider, create_llm_provider
-from app.rag import RAGManager, VectorStore, create_embeddings
 
 
 @lru_cache
@@ -24,25 +24,13 @@ def get_llm_provider() -> LLMProvider:
     return create_llm_provider(settings)
 
 
-def get_chat_model() -> BaseChatModel:
-    """Get LangChain chat model for dependency injection."""
-    provider = get_llm_provider()
-    return provider.get_chat_model()
-
-
 @lru_cache
-def get_business_connector() -> PostgresConnector | None:
-    """Get cached PostgreSQL connector for business data, or None if not configured."""
+def get_datasphere_connector() -> DatasphereConnector | FixtureConnector | None:
+    """Get cached Datasphere connector if configured, or offline data in demo mode."""
     settings = get_settings()
-    if not settings.business_database_url:
-        return None
-    return PostgresConnector(settings.business_database_url)
 
-
-@lru_cache
-def get_datasphere_connector() -> DatasphereConnector | None:
-    """Get cached Datasphere connector if configured."""
-    settings = get_settings()
+    if settings.demo_mode:
+        return FixtureConnector.from_yaml()
 
     if not settings.datasphere_host:
         return None
@@ -63,11 +51,6 @@ def get_datasphere_connector() -> DatasphereConnector | None:
 def get_skill_loader() -> SkillLoader:
     """Get cached skill loader with connector factory."""
     connector_factory = {}
-
-    business = get_business_connector()
-    if business:
-        connector_factory["postgres"] = business
-        connector_factory["business"] = business
 
     datasphere = get_datasphere_connector()
     if datasphere:
@@ -91,43 +74,39 @@ def get_skill_registry() -> SkillRegistry:
     return registry
 
 
-@lru_cache
-def get_vector_store() -> VectorStore:
-    """Get cached vector store instance."""
-    settings = get_settings()
-    embeddings = create_embeddings(settings)
-    return VectorStore(
-        embeddings=embeddings,
-        connection_string=settings.database_url,
-        collection_name=settings.vector_collection_name,
-    )
-
-
-@lru_cache
-def get_rag_manager() -> RAGManager:
-    """Get cached RAG manager instance."""
-    store = get_vector_store()
-    registry = get_skill_registry()
-    return RAGManager(store=store, registry=registry)
-
-
 def get_agent() -> Agent:
     """Get a configured agent instance."""
     settings = get_settings()
-    chat_model = get_chat_model()
-    registry = get_skill_registry()
-    rag_manager = get_rag_manager()
+    provider = get_llm_provider()
     return Agent(
-        chat_model,
-        registry,
+        provider.get_chat_model(),
+        get_skill_registry(),
         max_iterations=settings.max_iterations,
         llm_timeout=settings.llm_timeout,
         tool_timeout=settings.tool_timeout,
-        rag_manager=rag_manager,
+        model_name=f"{provider.provider_name}/{provider.model_name}",
     )
 
 
-async def get_session_store() -> AsyncGenerator[SessionStore]:
-    """Get session store with database session."""
-    async for db_session in get_db_session():
-        yield SessionStore(db_session, get_agent)
+def get_session_store() -> SessionStore:
+    """Get the session store."""
+    return SessionStore(get_session_factory(), get_agent)
+
+
+_bearer = HTTPBearer(auto_error=False)
+
+
+def require_api_key(
+    credentials: HTTPAuthorizationCredentials | None = Depends(_bearer),
+) -> None:
+    """Reject requests without the configured API key.
+
+    This is one shared key: it keeps strangers out, but does not tell users apart.
+    """
+    api_key = get_settings().api_key
+    if not api_key:
+        return
+    if credentials is None or not secrets.compare_digest(
+        credentials.credentials.encode(), api_key.encode()
+    ):
+        raise HTTPException(status_code=401, detail="Missing or invalid API key")

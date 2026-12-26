@@ -8,10 +8,10 @@ import importlib
 import inspect
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import yaml
-from pydantic import BaseModel, Field, create_model
+from pydantic import BaseModel, ConfigDict, Field, create_model
 
 from app.core.exception import ToolLoadError
 from app.core.tool import Tool
@@ -92,12 +92,9 @@ def _build_tool(
     input_schema = _build_input_schema(name, parameters)
 
     # Get the implementation function
-    if "implementation" in config:
-        func = _load_implementation(config["implementation"], connector)
-    elif "query_template" in config:
-        func = _build_query_function(config["query_template"], connector)
-    else:
-        raise ToolLoadError(f"Tool '{name}' needs 'implementation' or 'query_template'")
+    if "implementation" not in config:
+        raise ToolLoadError(f"Tool '{name}' needs an 'implementation'")
+    func = _load_implementation(config["implementation"], connector)
 
     return Tool(
         name=name,
@@ -128,12 +125,15 @@ def _build_field(
         return (nested | None, Field(default=None, description=description))
 
     param_type = _get_python_type(param_config.get("type", "string"))
+    if "enum" in param_config:
+        param_type = Literal[tuple(param_config["enum"])]
+    pattern = param_config.get("pattern")
 
     if required:
-        return (param_type, Field(description=description))
+        return (param_type, Field(description=description, pattern=pattern))
     if default is not None:
-        return (param_type, Field(default=default, description=description))
-    return (param_type | None, Field(default=None, description=description))
+        return (param_type, Field(default=default, description=description, pattern=pattern))
+    return (param_type | None, Field(default=None, description=description, pattern=pattern))
 
 
 def _build_input_schema(
@@ -150,7 +150,9 @@ def _build_input_schema(
         for param in parameters
     }
     model_name = "".join(word.capitalize() for word in tool_name.split("_")) + "Input"
-    return create_model(model_name, **fields)
+    # Reject unknown arguments. Ignoring them would run a query without a filter the
+    # model meant to apply.
+    return create_model(model_name, __config__=ConfigDict(extra="forbid"), **fields)
 
 
 def _get_python_type(type_str: str) -> type:
@@ -254,50 +256,3 @@ def _wrap_with_connector(func: Callable, connector: Any) -> Callable:
     if asyncio.iscoroutinefunction(func):
         return async_wrapper
     return wrapper
-
-
-def _build_query_function(
-    query_template: str,
-    connector: Any | None,
-) -> Callable[..., Any]:
-    """Build a function that executes a query template.
-
-    This enables zero-code tools that just run SQL/OData queries.
-
-    Args:
-        query_template: SQL/OData query with {placeholders}
-        connector: Connector to execute queries
-
-    Returns:
-        Async function that executes the query
-    """
-    if connector is None:
-        raise ToolLoadError("Query template tools require a connector")
-
-    async def execute_query(**kwargs: Any) -> dict[str, Any]:
-        """Execute the query template with provided parameters."""
-        # Simple string formatting (for basic templates)
-        try:
-            query = query_template.format(**kwargs)
-        except KeyError as e:
-            return {"error": f"Missing parameter: {e}"}
-
-        try:
-            # Try SQL execution first
-            if hasattr(connector, "execute_sql"):
-                results = await connector.execute_sql(query)
-            elif hasattr(connector, "execute"):
-                results = await connector.execute(query)
-            else:
-                return {"error": "Connector does not support query execution"}
-
-            return {
-                "query": query,
-                "row_count": len(results),
-                "rows": results[:100],  # Limit results
-                "truncated": len(results) > 100,
-            }
-        except Exception as e:
-            return {"error": str(e), "query": query}
-
-    return execute_query

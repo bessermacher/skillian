@@ -8,11 +8,15 @@ from langchain_openai import ChatOpenAI
 
 @dataclass
 class OpenAIProvider:
-    """OpenAI provider."""
+    """OpenAI provider.
+
+    Uses the Responses API, because GPT-6 models only support function calling in Chat
+    Completions with reasoning turned off.
+    """
 
     api_key: str
-    model: str = "gpt-4o"
-    temperature: float = 0.1
+    model: str
+    temperature: float | None = None
 
     def get_chat_model(self) -> BaseChatModel:
         """Return OpenAI chat model."""
@@ -20,6 +24,11 @@ class OpenAIProvider:
             api_key=self.api_key,
             model=self.model,
             temperature=self.temperature,
+            use_responses_api=True,
+            # The Responses API stores requests by default, and ours hold financial data.
+            # Reasoning then has to come back encrypted, to be sent again in the next call.
+            store=False,
+            include=["reasoning.encrypted_content"],
         )
 
     @property

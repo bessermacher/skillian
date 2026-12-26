@@ -28,13 +28,11 @@ class SkillLoader:
         ├── financial/
         │   ├── SKILL.md
         │   ├── tools.yaml
-        │   ├── tools.py
-        │   └── knowledge/
+        │   └── tools.py
         └── sales/
             ├── SKILL.md
             ├── tools.yaml
-            ├── tools.py
-            └── knowledge/
+            └── tools.py
     """
 
     def __init__(
@@ -64,9 +62,9 @@ class SkillLoader:
             SkillLoadError: If skill cannot be loaded.
         """
         skill_path = self._validate_skill_path(skill_name)
-        config, tools, knowledge_paths, _ = self._parse_and_load_tools(skill_name, skill_path)
+        config, tools, _ = self._parse_and_load_tools(skill_name, skill_path)
 
-        skill = self._build_skill(config, skill_name, tools, knowledge_paths)
+        skill = self._build_skill(config, skill_name, tools)
         self._loaded_skills[skill_name] = skill
         self._skill_mtimes[skill_name] = self._get_skill_mtime(skill_path)
         return skill
@@ -90,7 +88,7 @@ class SkillLoader:
         without actually loading functional tools.
         """
         skill_path = self._validate_skill_path(skill_name)
-        config, tools, knowledge_paths, tool_error = self._parse_and_load_tools(
+        config, tools, tool_error = self._parse_and_load_tools(
             skill_name, skill_path, graceful_tool_errors=not include_tools
         )
 
@@ -111,7 +109,6 @@ class SkillLoader:
             config,
             skill_name,
             tools,
-            knowledge_paths,
             metadata_extra={
                 "tool_count": tool_count if not tools else len(tools),
                 "tool_error": tool_error,
@@ -137,11 +134,11 @@ class SkillLoader:
         skill_path: Path,
         *,
         graceful_tool_errors: bool = False,
-    ) -> tuple[dict, list[Tool], list[str], str | None]:
-        """Parse SKILL.md, load tools, resolve knowledge paths.
+    ) -> tuple[dict, list[Tool], str | None]:
+        """Parse SKILL.md, and load tools.
 
         Returns:
-            (config, tools, knowledge_paths, tool_error_or_none)
+            (config, tools, tool_error_or_none)
         """
         try:
             config = parse_skill_md(skill_path / "SKILL.md")
@@ -165,17 +162,13 @@ class SkillLoader:
                 else:
                     raise SkillLoadError(f"Failed to load tools: {e}") from e
 
-        knowledge_dir = skill_path / "knowledge"
-        knowledge_paths = [str(knowledge_dir)] if knowledge_dir.exists() else []
-
-        return config, tools, knowledge_paths, tool_error
+        return config, tools, tool_error
 
     @staticmethod
     def _build_skill(
         config: dict,
         skill_name: str,
         tools: list[Tool],
-        knowledge_paths: list[str],
         metadata_extra: dict[str, Any] | None = None,
     ) -> ConfiguredSkill:
         """Build a ConfiguredSkill from parsed config."""
@@ -188,7 +181,6 @@ class SkillLoader:
             description=config.get("description", ""),
             system_prompt=config.get("instructions", ""),
             tools=tools,
-            knowledge_paths=knowledge_paths,
             metadata=metadata,
             version=config.get("version", "1.0.0"),
             author=config.get("author", ""),

@@ -1,22 +1,25 @@
-"""Session management for conversations with PostgreSQL persistence."""
+"""Session management for conversations, stored in the database."""
 
+import logging
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
 
 from sqlalchemy import func, select
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core import Agent
 from app.core.messages import Conversation, Message, MessageRole
 from app.db.models import SessionModel
 
+logger = logging.getLogger(__name__)
+
 
 def _serialize_conversation(conversation: Conversation) -> dict[str, Any]:
-    """Serialize a Conversation to a dict for JSONB storage."""
+    """Serialize a Conversation to a dict for JSON storage."""
     return {
         "messages": [
             {
@@ -31,7 +34,7 @@ def _serialize_conversation(conversation: Conversation) -> dict[str, Any]:
 
 
 def _deserialize_conversation(data: dict[str, Any]) -> Conversation:
-    """Deserialize a dict from JSONB to a Conversation."""
+    """Deserialize a dict from JSON to a Conversation."""
     conversation = Conversation()
     for msg_data in data.get("messages", []):
         message = Message(
@@ -63,10 +66,7 @@ class Session:
     created_at: datetime = field(default_factory=datetime.now)
     last_accessed: datetime = field(default_factory=datetime.now)
     message_count: int = 0
-
-    def touch(self) -> None:
-        """Update last accessed time."""
-        self.last_accessed = datetime.now()
+    stored: bool = False  # whether the database already has this session
 
     def increment_messages(self) -> None:
         """Increment message count."""
@@ -74,89 +74,84 @@ class Session:
 
 
 class SessionStore:
-    """PostgreSQL-backed session store."""
+    """Session store in SQLite or PostgreSQL.
 
-    def __init__(self, db: AsyncSession, agent_factory: Callable[[], Agent]):
+    Each method uses its own short transaction. Holding one open while the agent runs
+    would tie up a pooled connection for minutes.
+    """
+
+    def __init__(
+        self, session_factory: async_sessionmaker[AsyncSession], agent_factory: Callable[[], Agent]
+    ):
         """Initialize the session store.
 
         Args:
-            db: SQLAlchemy async session.
+            session_factory: Creates SQLAlchemy async sessions.
             agent_factory: Callable that creates a new Agent instance.
         """
-        self._db = db
+        self._session_factory = session_factory
         self._agent_factory = agent_factory
 
     async def create(self) -> Session:
-        """Create a new session.
-
-        Returns:
-            New session with a fresh agent.
-        """
-        session_id = uuid.uuid4()
-        agent = self._agent_factory()
-
-        db_session = SessionModel(
-            id=session_id,
-            message_count=0,
-            conversation_data=_serialize_conversation(agent.conversation),
-        )
-        self._db.add(db_session)
-        await self._db.flush()
-
+        """Start a new session with a fresh agent. ``update()`` stores it."""
+        now = datetime.now(UTC)
         return Session(
-            session_id=str(session_id),
-            agent=agent,
-            created_at=db_session.created_at,
-            last_accessed=db_session.last_accessed,
-            message_count=0,
+            session_id=str(uuid.uuid4()),
+            agent=self._agent_factory(),
+            created_at=now,
+            last_accessed=now,
         )
 
     async def get(self, session_id: str) -> Session | None:
         """Get a session by ID.
 
-        Args:
-            session_id: Session identifier.
-
         Returns:
-            Session if found, None otherwise.
+            The session, or None if it does not exist or was created with a different model,
+            prompt or tool set. Such a conversation refers to tools that may be gone, and
+            Claude rejects its earlier thinking blocks.
         """
         try:
             session_uuid = UUID(session_id)
         except ValueError:
             return None
 
-        result = await self._db.execute(select(SessionModel).where(SessionModel.id == session_uuid))
-        db_session = result.scalar_one_or_none()
+        async with self._session_factory() as db:
+            row = await db.get(SessionModel, session_uuid)
 
-        if db_session is None:
+        if row is None:
             return None
 
-        # Recreate agent and restore conversation
         agent = self._agent_factory()
-        agent.conversation = _deserialize_conversation(db_session.conversation_data)
+        if row.conversation_data.get("agent_fingerprint") != agent.fingerprint:
+            logger.info("Session %s was created with a different agent setup", session_id)
+            return None
+        agent.conversation = _deserialize_conversation(row.conversation_data)
 
         return Session(
             session_id=session_id,
             agent=agent,
-            created_at=db_session.created_at,
-            last_accessed=db_session.last_accessed,
-            message_count=db_session.message_count,
+            created_at=row.created_at,
+            last_accessed=row.last_accessed,
+            message_count=row.message_count,
+            stored=True,
         )
 
     async def update(self, session: Session) -> None:
-        """Update a session in the database.
-
-        Args:
-            session: Session to update.
-        """
+        """Store a session."""
         session_uuid = UUID(session.session_id)
-        result = await self._db.execute(select(SessionModel).where(SessionModel.id == session_uuid))
-        db_session = result.scalar_one_or_none()
-
-        if db_session:
-            db_session.message_count = session.message_count
-            db_session.conversation_data = _serialize_conversation(session.agent.conversation)
-            await self._db.flush()
+        async with self._session_factory.begin() as db:
+            row = await db.get(SessionModel, session_uuid)
+            if row is None:
+                if session.stored:
+                    return  # deleted while the agent was running
+                row = SessionModel(id=session_uuid)
+                db.add(row)
+            row.message_count = session.message_count
+            row.conversation_data = {
+                "agent_fingerprint": session.agent.fingerprint,
+                **_serialize_conversation(session.agent.conversation),
+            }
+        session.stored = True
 
     async def delete(self, session_id: str) -> bool:
         """Delete a session.
@@ -172,31 +167,35 @@ class SessionStore:
         except ValueError:
             return False
 
-        result = await self._db.execute(select(SessionModel).where(SessionModel.id == session_uuid))
-        db_session = result.scalar_one_or_none()
-
-        if db_session:
-            await self._db.delete(db_session)
-            await self._db.flush()
-            return True
-        return False
+        async with self._session_factory.begin() as db:
+            row = await db.get(SessionModel, session_uuid)
+            if row is None:
+                return False
+            await db.delete(row)
+        return True
 
     async def list_all(self) -> list[SessionInfo]:
-        """List all sessions (metadata only — no agent created)."""
-        result = await self._db.execute(select(SessionModel))
-        db_sessions = result.scalars().all()
+        """List all sessions (metadata only, without loading conversations)."""
+        query = select(
+            SessionModel.id,
+            SessionModel.created_at,
+            SessionModel.last_accessed,
+            SessionModel.message_count,
+        )
+        async with self._session_factory() as db:
+            rows = (await db.execute(query)).all()
 
         return [
             SessionInfo(
-                session_id=str(db_session.id),
-                created_at=db_session.created_at,
-                last_accessed=db_session.last_accessed,
-                message_count=db_session.message_count,
+                session_id=str(row.id),
+                created_at=row.created_at,
+                last_accessed=row.last_accessed,
+                message_count=row.message_count,
             )
-            for db_session in db_sessions
+            for row in rows
         ]
 
     async def count(self) -> int:
         """Get the number of active sessions."""
-        result = await self._db.execute(select(func.count()).select_from(SessionModel))
-        return result.scalar() or 0
+        async with self._session_factory() as db:
+            return await db.scalar(select(func.count()).select_from(SessionModel)) or 0

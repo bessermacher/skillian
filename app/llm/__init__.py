@@ -6,6 +6,7 @@ from app.llm.factory import LLMFactoryError, create_llm_provider
 from app.llm.ollama import OllamaProvider
 from app.llm.openai import OpenAIProvider
 from app.llm.protocol import LLMProvider
+from app.llm.scripted import ScriptedProvider
 
 __all__ = [
     "LLMProvider",
@@ -15,4 +16,5 @@ __all__ = [
     "AnthropicProvider",
     "OpenAIProvider",
     "CustomOpenAIProvider",
+    "ScriptedProvider",
 ]

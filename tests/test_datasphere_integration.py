@@ -1,58 +1,52 @@
-"""Integration tests for Datasphere (requires real connection)."""
+"""Integration tests for Datasphere (requires a real connection, configured in .env).
+
+They read no business data: one runs SELECT 1, the other selects zero rows.
+"""
 
 import pytest
 
-from app.config import get_settings
+from app.config import Settings
 from app.connectors.datasphere import DatasphereConnector
+from app.skills.common import get_source_config
+from app.skills.ownership_check.tools import OWNERSHIP_TABLE
+
+pytestmark = pytest.mark.integration
 
 
 @pytest.fixture
-def real_connector():
-    """Create real connector from settings. Skip if not configured."""
-    settings = get_settings()
+async def connector():
+    """Connector built from .env. Skips if Datasphere is not configured."""
+    settings = Settings(_env_file=".env")
     if not settings.datasphere_host:
         pytest.skip("Datasphere not configured")
 
-    return DatasphereConnector(
+    async with DatasphereConnector(
         host=settings.datasphere_host,
-        space=settings.datasphere_space,
-        client_id=settings.datasphere_client_id,
-        client_secret=settings.datasphere_client_secret,
-        token_url=settings.datasphere_token_url,
+        user=settings.datasphere_user,
+        password=settings.datasphere_password,
         port=settings.datasphere_port,
+        encrypt=settings.datasphere_encrypt,
+        ssl_validate_certificate=settings.datasphere_ssl_validate_certificate,
         timeout=settings.datasphere_timeout,
-        max_connections=settings.datasphere_max_connections,
+    ) as connector:
+        yield connector
+
+
+async def test_health_check(connector):
+    assert await connector.health_check() is True
+
+
+@pytest.mark.parametrize("table", get_source_config().get_all_table_names())
+async def test_configured_columns_exist(connector, table):
+    """A column missing from a view would make every check on it fail."""
+    config = get_source_config()
+    info = config.get_table_info(table)
+    columns = {d.column for d in info.check_dimensions} | set(info.default_filters)
+    columns |= {m.column for m in info.measures}
+    if table == OWNERSHIP_TABLE:
+        assert {"ZCOMPCODE", "FISCPER", "ZSCOPE", "ZVERSION"} <= columns
+
+    selected = ", ".join(f'"{c}"' for c in sorted(columns))
+    await connector.execute_sql(
+        f'SELECT {selected} FROM "{config.schema_name}"."{table}" WHERE 1 = 0'
     )
-
-
-@pytest.mark.integration
-class TestDatasphereIntegration:
-    @pytest.mark.asyncio
-    async def test_connect_and_list(self, real_connector):
-        await real_connector.connect()
-        try:
-            entities = await real_connector.list_entities()
-            assert isinstance(entities, list)
-        finally:
-            await real_connector.close()
-
-    @pytest.mark.asyncio
-    async def test_health_check(self, real_connector):
-        await real_connector.connect()
-        try:
-            healthy = await real_connector.health_check()
-            assert healthy is True
-        finally:
-            await real_connector.close()
-
-    @pytest.mark.asyncio
-    async def test_execute_simple_query(self, real_connector):
-        """Test a simple SQL query against Datasphere."""
-        await real_connector.connect()
-        try:
-            # This query depends on the actual schema in Datasphere
-            # In real tests, you'd use a known table/view
-            results = await real_connector.execute_sql("SELECT 1 as test_column")
-            assert isinstance(results, list)
-        finally:
-            await real_connector.close()

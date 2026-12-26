@@ -4,18 +4,17 @@ import logging
 import sys
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.api import router
+from app.api.routes import health_router, router
 from app.config import get_settings
 from app.db import close_db, init_db
 from app.dependencies import (
-    get_business_connector,
     get_datasphere_connector,
     get_llm_provider,
-    get_rag_manager,
     get_skill_registry,
+    require_api_key,
 )
 
 
@@ -51,6 +50,11 @@ async def lifespan(app: FastAPI):
     logger.info("Skills registered: %d", registry.skill_count)
     logger.info("Tools available: %d", registry.tool_count)
 
+    if settings.demo_mode:
+        logger.warning("DEMO_MODE is on: all SAP data is invented")
+    if not settings.api_key:
+        logger.warning("API_KEY is not set: anyone who can reach this API can use it")
+
     # Initialize Datasphere connector if configured
     datasphere = get_datasphere_connector()
     if datasphere:
@@ -59,15 +63,6 @@ async def lifespan(app: FastAPI):
             logger.info("Datasphere connector initialized for space: %s", settings.datasphere_space)
         except Exception as e:
             logger.warning("Datasphere initialization failed: %s", e)
-
-    # Ingest knowledge on startup
-    try:
-        rag_manager = get_rag_manager()
-        results = rag_manager.ingest_all_skills()
-        total = sum(results.values())
-        logger.info("Knowledge ingested: %d chunks from %d skills", total, len(results))
-    except Exception as e:
-        logger.warning("RAG initialization failed: %s", e)
 
     yield
 
@@ -81,13 +76,6 @@ async def lifespan(app: FastAPI):
             logger.debug("Datasphere connector closed")
         except Exception as e:
             logger.warning("Error closing Datasphere connector: %s", e)
-
-    try:
-        connector = get_business_connector()
-        await connector.close()
-        logger.debug("Business database connection closed")
-    except Exception as e:
-        logger.warning("Error closing business database: %s", e)
 
     await close_db()
     logger.info("Shutdown complete")
@@ -123,7 +111,8 @@ app.add_middleware(
 )
 
 # Include API routes
-app.include_router(router, prefix="/api/v1")
+app.include_router(health_router, prefix="/api/v1")
+app.include_router(router, prefix="/api/v1", dependencies=[Depends(require_api_key)])
 
 
 if __name__ == "__main__":

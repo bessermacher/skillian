@@ -2,7 +2,7 @@
 
 import typer
 
-from app.cli.openapi_commands import openapi_app
+from app.cli.demo_commands import demo
 from app.cli.skill_commands import skill_app
 
 app = typer.Typer(
@@ -11,9 +11,8 @@ app = typer.Typer(
     no_args_is_help=True,
 )
 
-# Register sub-commands
 app.add_typer(skill_app, name="skill", help="Manage skills")
-app.add_typer(openapi_app, name="openapi", help="OpenAPI tool generation")
+app.command()(demo)
 
 
 @app.command()

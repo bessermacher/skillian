@@ -18,7 +18,6 @@ class ConfiguredSkill:
     description: str
     system_prompt: str
     tools: list[Tool] = field(default_factory=list)
-    knowledge_paths: list[str] = field(default_factory=list)
     metadata: dict[str, Any] = field(default_factory=dict)
 
     # Optional fields from SKILL.md

@@ -65,11 +65,17 @@ class Tool:
                     coerced[field_name] = [value]
                     logger.debug("Tool %s: coerced %s from str to list", self.name, field_name)
 
-            # Coerce list/other → dict when a dict is expected
+            # Coerce an empty list → dict when a dict is expected. A non-empty list is left
+            # for Pydantic to reject: dropping its content would silently remove filters.
             elif expected is dict or origin is dict:
-                if isinstance(value, list):
+                if value == []:
                     coerced[field_name] = {}
                     logger.debug("Tool %s: coerced %s from list to dict", self.name, field_name)
+
+            # Coerce int → str when text is expected (e.g. company_code: 1110)
+            elif expected is str and isinstance(value, int) and not isinstance(value, bool):
+                coerced[field_name] = str(value)
+                logger.debug("Tool %s: coerced %s from int to str", self.name, field_name)
 
             # Coerce str → int/float when a number is expected
             elif expected in (int, float) and isinstance(value, str):

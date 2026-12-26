@@ -169,12 +169,6 @@ def skill_info(
             except Exception:
                 pass
 
-    # Knowledge paths
-    if skill.knowledge_paths:
-        console.print("\n[bold]Knowledge Paths:[/bold]")
-        for path in skill.knowledge_paths:
-            console.print(f"  - {path}")
-
     # System prompt preview
     if skill.system_prompt:
         console.print("\n[bold]System Prompt (preview):[/bold]")
@@ -219,18 +213,12 @@ def create_skill(
             content = content.replace("domain-name", domain or skill_name)
             skill_md.write_text(content)
 
-    # Create knowledge directory
-    knowledge_dir = new_skill_dir / "knowledge"
-    knowledge_dir.mkdir(exist_ok=True)
-    (knowledge_dir / ".gitkeep").touch()
-
     console.print(f"[green]Created skill '{skill_name}' at {new_skill_dir}[/green]")
     console.print("\nNext steps:")
     console.print(f"  1. Edit {new_skill_dir / 'SKILL.md'}")
     console.print(f"  2. Define tools in {new_skill_dir / 'tools.yaml'}")
     console.print(f"  3. Implement tools in {new_skill_dir / 'tools.py'}")
-    console.print(f"  4. Add knowledge documents to {knowledge_dir}")
-    console.print(f"  5. Run: skillian skill validate {skill_name}")
+    console.print(f"  4. Run: skillian skill validate {skill_name}")
 
 
 def _create_basic_skill(skill_dir: Path, skill_name: str, domain: str):

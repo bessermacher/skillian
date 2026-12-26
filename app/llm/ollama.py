@@ -12,14 +12,14 @@ class OllamaProvider:
 
     base_url: str
     model: str
-    temperature: float = 0.1
+    temperature: float | None = None
 
     def get_chat_model(self) -> BaseChatModel:
         """Return Ollama chat model."""
         return ChatOllama(
             base_url=self.base_url,
             model=self.model,
-            temperature=self.temperature,
+            temperature=0.1 if self.temperature is None else self.temperature,
         )
 
     @property

@@ -6,6 +6,7 @@ from app.llm.custom_openai import CustomOpenAIProvider
 from app.llm.ollama import OllamaProvider
 from app.llm.openai import OpenAIProvider
 from app.llm.protocol import LLMProvider
+from app.llm.scripted import ScriptedProvider
 
 
 class LLMFactoryError(Exception):
@@ -25,7 +26,7 @@ def create_llm_provider(settings: Settings) -> LLMProvider:
             return AnthropicProvider(
                 api_key=settings.anthropic_api_key,
                 model=settings.anthropic_model,
-                temperature=settings.llm_temperature,
+                effort=settings.anthropic_effort,
             )
         case "openai":
             return OpenAIProvider(
@@ -42,5 +43,7 @@ def create_llm_provider(settings: Settings) -> LLMProvider:
                 timeout=settings.custom_openai_timeout,
                 max_retries=settings.custom_openai_max_retries,
             )
+        case "scripted":
+            return ScriptedProvider()
         case _:
             raise LLMFactoryError(f"Unknown provider: {settings.llm_provider}")

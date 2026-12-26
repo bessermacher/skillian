@@ -1,86 +1,39 @@
 tools:
-  - name: start_investigation
+  - name: run_investigation
     description: |
-      Start a new data investigation by recording the problem description.
+      Find out why data is missing from the Consolidated Management PnL report for one
+      company code, fiscal period and version.
 
-      Creates a new investigation context to track findings as you work
-      through the diagnostic steps. Call this first when the user reports
-      a data issue.
+      Checks the reporting table, then the BPC mart or company ownership as needed, in a
+      single call. Returns the outcome, a conclusion, recommended actions, the filters that
+      were applied (including defaults), and the evidence from each check.
 
-      Returns an investigation ID and confirms the investigation is started.
+      Use it when a user reports missing or incomplete data. For several companies, periods
+      or versions, call it once for each.
     parameters:
-      - name: problem_description
-        type: string
-        required: true
-        description: >
-          Description of the data issue being investigated
-          (e.g. "No actual data for CoCd 1110 in Dec 2024 in CM report")
-      - name: report_name
-        type: string
-        required: false
-        description: >
-          Name of the report with the issue (e.g. "Consolidated Management PnL")
       - name: company_code
         type: string
-        required: false
-        description: Company code being investigated (e.g. "1110")
+        required: true
+        pattern: '^[A-Za-z0-9_]{1,10}$'
+        description: Company code (CoCd), e.g. "1110". Ask the user if they did not give one.
       - name: fiscal_period
         type: string
-        required: false
-        description: "Fiscal period in YYYYMMM format (e.g. '2024012' for Dec 2024, '2024001' for Jan 2024)"
+        required: true
+        pattern: '^\d{4}0(0[1-9]|1[0-6])$'
+        description: >
+          Fiscal period as YYYYMMM, e.g. "2024012" for December 2024.
+          Ask the user if they did not give one.
       - name: version
         type: string
         required: false
+        default: "001"
+        enum: ["001", "002", "003", "004", "021"]
         description: >
-          Version code (e.g. '001' for Actuals, '021' for Forecast).
-          Defaults to '001' if not specified.
-    implementation: app.skills.data_investigation.tools:start_investigation
-
-  - name: record_finding
-    description: |
-      Record a finding from an investigation step.
-
-      After each investigation step (data check, ownership check, etc.),
-      use this tool to record what was found and your conclusion.
-      This builds up the investigation trail for the final summary.
-    parameters:
-      - name: step_name
-        type: string
-        required: true
-        description: >
-          Name of the investigation step (e.g. "Check reporting table",
-          "Check BPC engine", "Check ownership")
-      - name: result_summary
-        type: string
-        required: true
-        description: >
-          Brief summary of the result (e.g. "No data found in CV_ZBC_AA61
-          for CoCd 1110 in period 2024012")
-      - name: conclusion
-        type: string
-        required: true
-        description: >
-          Your interpretation of the finding and what it means
-          (e.g. "Data is missing from reporting table. Need to check BPC engine next.")
-      - name: tool_used
+          001 Actual, 002 Actuals at last year budget rate, 003 Actuals at budget rate,
+          004 Actuals at next year budget rate, 021 Forecast.
+      - name: group_account
         type: string
         required: false
-        description: Name of the tool that was called for this step
-      - name: status
-        type: string
-        required: false
-        description: >
-          Status of this finding: "issue_found", "normal", or "needs_further_check".
-          Defaults to "needs_further_check".
-    implementation: app.skills.data_investigation.tools:record_finding
-
-  - name: get_investigation_summary
-    description: |
-      Get a complete summary of the current investigation.
-
-      Returns all recorded findings in order, the investigation status,
-      and a structured trail of the investigation. Use this at the end
-      of an investigation to present results to the user, or mid-investigation
-      to review progress.
-    parameters: []
-    implementation: app.skills.data_investigation.tools:get_investigation_summary
+        pattern: '^\d{1,10}$'
+        description: Group account. Only set it if the user names one.
+    implementation: app.skills.data_investigation.tools:run_investigation

@@ -1,7 +1,5 @@
 """Database connection and session management."""
 
-from collections.abc import AsyncGenerator
-
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from app.config import get_settings
@@ -24,7 +22,7 @@ def _get_engine(force_new: bool = False):
     return _engine
 
 
-def _get_session_factory(force_new: bool = False):
+def get_session_factory(force_new: bool = False):
     """Get or create the session factory."""
     global _async_session_factory
     if _async_session_factory is None or force_new:
@@ -50,15 +48,3 @@ async def close_db() -> None:
         await _engine.dispose()
         _engine = None
         _async_session_factory = None
-
-
-async def get_db_session() -> AsyncGenerator[AsyncSession]:
-    """FastAPI dependency for database sessions."""
-    session_factory = _get_session_factory()
-    async with session_factory() as session:
-        try:
-            yield session
-            await session.commit()
-        except Exception:
-            await session.rollback()
-            raise

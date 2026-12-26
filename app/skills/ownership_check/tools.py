@@ -1,73 +1,59 @@
 """Tool implementations for ownership_check skill."""
 
 import logging
-import re
 from typing import Any
 
-from app.connectors.datasphere import DatasphereQueryError
-from app.skills.common import get_connector
+from app.connectors.datasphere import DatasphereError
+from app.skills.common import (
+    LEGAL_SCOPES,
+    CheckStatus,
+    fiscal_period_error,
+    get_connector,
+    get_source_config,
+)
 
 logger = logging.getLogger(__name__)
 
-# Pattern for valid parameter values (alphanumeric only — fiscal periods and company codes)
-_VALID_PARAM = re.compile(r"^[a-zA-Z0-9_]+$")
+OWNERSHIP_TABLE = "CV_ZBC_AA08Z"
 
 
 async def check_ownership(
-    param_fiscper: str,
-    param_cocd: str,
+    company_code: str,
+    fiscal_period: str,
     connector: Any = None,
 ) -> dict[str, Any]:
-    """Check if a company code is present in the defined scope and fiscal period."""
-    conn = get_connector(connector)
+    """Check if a company code is in a legal consolidation scope for a fiscal period."""
+    subject = {"company_code": company_code, "fiscal_period": fiscal_period}
 
-    # Validate inputs to prevent SQL injection
-    if not _VALID_PARAM.match(param_fiscper):
-        return {
-            "error": f"Invalid fiscal period: {param_fiscper}",
-            "result": None,
-            "param_fiscper": param_fiscper,
-            "param_cocd": param_cocd,
-        }
-    if not _VALID_PARAM.match(param_cocd):
-        return {
-            "error": f"Invalid company code: {param_cocd}",
-            "result": None,
-            "param_fiscper": param_fiscper,
-            "param_cocd": param_cocd,
-        }
+    if error := fiscal_period_error(fiscal_period):
+        return {"status": CheckStatus.CHECK_FAILED, "error": error, **subject}
 
-    query = f"""
-SELECT * FROM "BW2AI"."CV_ZBC_AA08Z"
-WHERE "FISCPER" = '{param_fiscper}'
- AND "ZCOMPCODE" = '{param_cocd}'
- AND (("ZSCOPE" IN ('S_LEGAL', 'S_LEGAL_DKK', 'S_LEGAL_SPECIAL') AND "ZVERSION" = '001')
- OR ("ZSCOPE" = 'S_LEGAL' AND "ZVERSION" = '021'))
-""".strip()
+    # Actuals ownership is kept under version 001 in every legal scope,
+    # forecast ownership under version 021 in S_LEGAL only.
+    placeholders = ", ".join("?" for _ in LEGAL_SCOPES)
+    query = (
+        'SELECT "ZSCOPE", "ZVERSION", COUNT(*) AS "ROW_COUNT" '
+        f'FROM "{get_source_config().schema_name}"."{OWNERSHIP_TABLE}" '
+        'WHERE "FISCPER" = ? AND "ZCOMPCODE" = ? '
+        f'AND (("ZSCOPE" IN ({placeholders}) AND "ZVERSION" = ?) '
+        'OR ("ZSCOPE" = ? AND "ZVERSION" = ?)) '
+        'GROUP BY "ZSCOPE", "ZVERSION"'
+    )
+    parameters = [fiscal_period, company_code, *LEGAL_SCOPES, "001", "S_LEGAL", "021"]
 
-    logger.info("check_ownership: fiscper=%s cocd=%s", param_fiscper, param_cocd)
-    logger.debug("check_ownership: query=\n%s", query)
+    logger.info("check_ownership: %s", subject)
 
     try:
-        results = await conn.execute_sql(query)
-        found = len(results) > 0
+        rows = await get_connector(connector).execute_sql(query, parameters)
+    except DatasphereError as e:
+        logger.error("check_ownership: query failed: %s", e)
+        return {"status": CheckStatus.CHECK_FAILED, "error": str(e), **subject}
 
-        logger.info("check_ownership: found=%s rows=%d", found, len(results))
-        for row in results[:3]:
-            logger.debug("check_ownership: sample_row=%s", row)
-
-        return {
-            "result": found,
-            "rows_found": len(results),
-            "param_fiscper": param_fiscper,
-            "param_cocd": param_cocd,
-            "columns": list(results[0].keys()) if results else [],
-        }
-    except DatasphereQueryError as e:
-        logger.error("check_ownership: query failed — %s", e)
-        return {
-            "error": str(e),
-            "result": None,
-            "param_fiscper": param_fiscper,
-            "param_cocd": param_cocd,
-        }
+    return {
+        "status": CheckStatus.FOUND if rows else CheckStatus.NOT_FOUND,
+        "in_scope": bool(rows),
+        "row_count": sum(r["ROW_COUNT"] for r in rows),
+        # Which scope and version matched, so a forecast-only match stays visible.
+        "matches": [{"scope": r["ZSCOPE"], "version": r["ZVERSION"]} for r in rows],
+        **subject,
+    }

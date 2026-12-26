@@ -11,7 +11,6 @@ class Skill(Protocol):
 
     A skill represents a domain-specific capability composed of:
     - Tools: Callable functions the LLM can invoke
-    - Knowledge: RAG documents for context (optional)
     - System Prompt: Domain-specific instructions
 
     Example:
@@ -32,9 +31,6 @@ class Skill(Protocol):
             def system_prompt(self) -> str:
                 return "You are a data analyst..."
 
-            @property
-            def knowledge_paths(self) -> list[str]:
-                return ["app/skills/data_analyst/knowledge/"]
     """
 
     @property
@@ -55,11 +51,6 @@ class Skill(Protocol):
     @property
     def system_prompt(self) -> str:
         """System prompt providing domain context to the LLM."""
-        ...
-
-    @property
-    def knowledge_paths(self) -> list[str]:
-        """Paths to knowledge documents for RAG (can be empty)."""
         ...
 
     def get_tool(self, name: str) -> Tool | None:

@@ -1,177 +1,211 @@
-"""Tool implementations for data_investigation skill."""
+"""Missing-data investigation for the Consolidated Management PnL report.
 
-from contextvars import ContextVar
-from datetime import UTC, datetime
+The decision tree runs entirely in code. The model only supplies the inputs and
+explains the result, so a diagnosis never depends on it following instructions.
+"""
+
+import logging
+from enum import StrEnum
 from typing import Any
 
-from app.skills.common import get_connector
+from pydantic import BaseModel
 
-# Request-scoped investigation state via contextvars.
-# Each asyncio task (i.e. each FastAPI request) gets its own value,
-# preventing cross-request leakage in concurrent scenarios.
-_current_investigation: ContextVar[dict[str, Any] | None] = ContextVar(
-    "_current_investigation", default=None
-)
+from app.skills.common import LEGAL_SCOPES, CheckStatus, get_source_config
+from app.skills.data_availability.source_config import VERSION_COLUMN
+from app.skills.data_availability.tools import check_data_availability
+from app.skills.ownership_check.tools import OWNERSHIP_TABLE, check_ownership
 
+logger = logging.getLogger(__name__)
 
-_VERSION_TABLE_MAP = {
-    "001": "CV_ZBC_AA61",
-    "002": "CV_ZBC_AA61",
-    "003": "CV_ZBC_AA61",
-    "004": "CV_ZBC_AA61",
-    "021": "CV_ZBC_AA62",
-}
-
-_VERSION_NAMES = {
-    "001": "Actual",
-    "002": "Actuals at last year budget rate",
-    "003": "Actuals at budget rate",
-    "004": "Actuals at next year budget rate",
-    "021": "Forecast",
-}
+BPC_MART_TABLE = "CV_ZFI_AA01"
+GROUP_ACCOUNT_COLUMN = "ZGRPACCT"
 
 
-def _build_next_step(inv: dict[str, Any]) -> dict[str, Any]:
-    """Build the next_step directive from an investigation's state."""
-    version = inv.get("version", "001")
-    table = _VERSION_TABLE_MAP.get(version, "CV_ZBC_AA61")
-    filters: dict[str, str] = {}
-    if inv.get("company_code"):
-        filters["ZCOMPCODE"] = inv["company_code"]
-    if inv.get("fiscal_period"):
-        filters["FISCPER"] = inv["fiscal_period"]
-    return {
-        "action": "call check_data_availability now",
-        "table": table,
-        "filters": filters,
-        "version": version,
-        "version_name": _VERSION_NAMES.get(version, f"Version {version}"),
-    }
+class Outcome(StrEnum):
+    """Every conclusion an investigation can reach."""
+
+    DATA_PRESENT = "data_present"
+    DATA_NETS_TO_ZERO = "data_nets_to_zero"
+    NON_STANDARD_SCOPE = "non_standard_scope"
+    NOT_IN_SCOPE = "not_in_scope"
+    CONSOLIDATION_INCOMPLETE = "consolidation_incomplete"
+    REPORTING_LOAD_MISSING = "reporting_load_missing"
+    UPSTREAM_MISSING = "upstream_missing"
+    INCONCLUSIVE = "inconclusive"
 
 
-def start_investigation(
-    problem_description: str,
-    report_name: str | None = None,
-    company_code: str | None = None,
-    fiscal_period: str | None = None,
-    version: str | None = None,
+class Evidence(BaseModel):
+    """What one check asked and what it returned."""
+
+    check: str
+    table: str
+    status: CheckStatus
+    filters: dict[str, str]
+    row_count: int | None = None
+    details: list[dict[str, Any]] = []
+    error: str | None = None
+
+
+class InvestigationResult(BaseModel):
+    """Result of an investigation."""
+
+    outcome: Outcome
+    conclusion: str
+    recommended_actions: list[str]
+    company_code: str
+    fiscal_period: str
+    version: str
+    version_name: str
+    filters_applied: dict[str, str]  # including defaults the user did not ask for
+    evidence: list[Evidence]
+
+
+def _data_evidence(check: str, result: dict[str, Any]) -> Evidence:
+    return Evidence(
+        check=check,
+        table=result["table"],
+        status=result["status"],
+        filters=result["filters_applied"],
+        row_count=result.get("row_count"),
+        details=result.get("groups", []),
+        error=result.get("error"),
+    )
+
+
+async def run_investigation(
+    company_code: str,
+    fiscal_period: str,
+    version: str = "001",
+    group_account: str | None = None,
     connector: Any = None,
 ) -> dict[str, Any]:
-    """Start a new data investigation."""
-    if connector is not None:
-        get_connector(connector)
+    """Find out why data is missing from the Consolidated Management PnL report."""
+    config = get_source_config()
+    version_config = config.get_version(version)
+    if version_config is None:
+        return {"error": f"Unknown version '{version}'"}
 
-    current = _current_investigation.get()
+    filters = {"ZCOMPCODE": company_code, "FISCPER": fiscal_period, VERSION_COLUMN: version}
+    if group_account:
+        # SAP stores account numbers zero-padded to 10 characters.
+        filters[GROUP_ACCOUNT_COLUMN] = group_account.zfill(10)
 
-    # Guard: refuse to restart if an investigation is already in progress.
-    if current is not None and current["status"] == "in_progress":
-        return {
-            "error": "Investigation already in progress. Do NOT call start_investigation again.",
-            "investigation_id": current["id"],
-            "instruction": (
-                "Continue the current investigation. "
-                "Call check_data_availability NOW with the table and filters below."
-            ),
-            "next_step": _build_next_step(current),
-        }
+    evidence: list[Evidence] = []
 
-    version = version or "001"
+    def finish(outcome: Outcome, conclusion: str, *actions: str) -> dict[str, Any]:
+        logger.info(
+            "Investigation %s/%s/%s: %s", company_code, fiscal_period, version, outcome.value
+        )
+        return InvestigationResult(
+            outcome=outcome,
+            conclusion=conclusion,
+            recommended_actions=list(actions),
+            company_code=company_code,
+            fiscal_period=fiscal_period,
+            version=version,
+            version_name=version_config.name,
+            filters_applied=evidence[0].filters,
+            evidence=evidence,
+        ).model_dump(mode="json")
 
-    new_inv = {
-        "id": f"inv_{datetime.now(UTC).strftime('%Y%m%d_%H%M%S_%f')}",
-        "started_at": datetime.now(UTC).isoformat(),
-        "problem_description": problem_description,
-        "report_name": report_name,
-        "company_code": company_code,
-        "fiscal_period": fiscal_period,
-        "version": version,
-        "findings": [],
-        "status": "in_progress",
-    }
-    _current_investigation.set(new_inv)
+    def inconclusive(table: str, known: str = "") -> dict[str, Any]:
+        return finish(
+            Outcome.INCONCLUSIVE,
+            f"{known}Could not query {table}, so the cause is not known. "
+            "This does not mean that data is missing.",
+            f"Resolve the error for {table}, then run the investigation again.",
+        )
 
-    return {
-        "investigation_id": new_inv["id"],
-        "status": "started",
-        "next_step": _build_next_step(new_inv),
-    }
+    # Step 1: the reporting table
+    reporting = await check_data_availability(
+        version_config.table, filters=filters, connector=connector
+    )
+    evidence.append(_data_evidence("Reporting table", reporting))
 
+    if reporting["status"] == CheckStatus.CHECK_FAILED:
+        return inconclusive(version_config.table)
 
-def record_finding(
-    step_name: str,
-    result_summary: str,
-    conclusion: str,
-    tool_used: str | None = None,
-    status: str | None = None,
-    connector: Any = None,
-) -> dict[str, Any]:
-    """Record a finding from an investigation step."""
-    if connector is not None:
-        get_connector(connector)
+    if reporting["status"] == CheckStatus.NOT_FOUND:
+        # Step 2B: is the data at least in the mart upstream of reporting?
+        mart = await check_data_availability(
+            BPC_MART_TABLE,
+            filters={"ZCOMPCODE": company_code, "FISCPER": fiscal_period},
+            connector=connector,
+        )
+        evidence.append(_data_evidence("BPC mart", mart))
 
-    current = _current_investigation.get()
+        if mart["status"] == CheckStatus.CHECK_FAILED:
+            return inconclusive(BPC_MART_TABLE, "The reporting table has no matching rows. ")
+        if mart["status"] == CheckStatus.FOUND:
+            return finish(
+                Outcome.REPORTING_LOAD_MISSING,
+                "Data exists in the BPC mart but not in the reporting table, so the reporting "
+                "load probably did not run. The mart holds no version or group account, so its "
+                "rows may belong to a different version or account than the one requested.",
+                "Check the reporting data load logs, and trigger a reporting refresh if needed.",
+            )
+        return finish(
+            Outcome.UPSTREAM_MISSING,
+            "Neither the reporting table nor the BPC mart has matching rows. "
+            "The data is missing upstream of the BPC mart.",
+            "Check the source data loads into BPC.",
+        )
 
-    if current is None:
-        return {
-            "error": "No active investigation. Call start_investigation first.",
-        }
+    groups = reporting["groups"]
+    scopes = {g["ZSCOPE"] for g in groups if g.get("ZSCOPE")}
 
-    finding = {
-        "step_number": len(current["findings"]) + 1,
-        "step_name": step_name,
-        "tool_used": tool_used,
-        "result_summary": result_summary,
-        "conclusion": conclusion,
-        "status": status or "needs_further_check",
-        "recorded_at": datetime.now(UTC).isoformat(),
-    }
+    if legal := sorted(scopes.intersection(LEGAL_SCOPES)):
+        measures = reporting["totals"]
+        if all(not g.get(m) for g in groups if g.get("ZSCOPE") in legal for m in measures):
+            return finish(
+                Outcome.DATA_NETS_TO_ZERO,
+                f"Rows exist in a legal scope ({', '.join(legal)}), but their amounts net to "
+                "zero, so the report can look empty.",
+                "Check whether offsetting postings are expected for this company and period.",
+            )
+        return finish(
+            Outcome.DATA_PRESENT,
+            f"Data exists in a legal consolidation scope ({', '.join(legal)}). "
+            "The cause is probably in the report configuration or the user's filters.",
+            "Compare the report's filters with the filters applied here.",
+        )
 
-    current["findings"].append(finding)
+    if scopes == {"S_NONE"}:
+        # Step 2A: currency conversion ran, but no consolidation scope was assigned.
+        ownership = await check_ownership(
+            company_code=company_code, fiscal_period=fiscal_period, connector=connector
+        )
+        evidence.append(
+            Evidence(
+                check="Ownership",
+                table=OWNERSHIP_TABLE,
+                status=ownership["status"],
+                filters={"ZCOMPCODE": company_code, "FISCPER": fiscal_period},
+                row_count=ownership.get("row_count"),
+                details=ownership.get("matches", []),
+                error=ownership.get("error"),
+            )
+        )
+        stopped = "Currency conversion ran but consolidation stopped (only scope S_NONE). "
 
-    return {
-        "recorded": True,
-        "step_number": finding["step_number"],
-        "step_name": step_name,
-        "total_findings": len(current["findings"]),
-    }
+        if ownership["status"] == CheckStatus.CHECK_FAILED:
+            return inconclusive(OWNERSHIP_TABLE, stopped)
+        if ownership["status"] == CheckStatus.FOUND:
+            return finish(
+                Outcome.CONSOLIDATION_INCOMPLETE,
+                f"{stopped}The company is in scope, so the consolidation run probably failed "
+                "or did not finish.",
+                "Re-run consolidation for this period.",
+            )
+        return finish(
+            Outcome.NOT_IN_SCOPE,
+            f"{stopped}The company has no ownership record for this period, so it is not in "
+            "the consolidation scope.",
+            "Ask the consolidation team whether the company was removed from scope on purpose.",
+        )
 
-
-def get_investigation_summary(
-    connector: Any = None,
-) -> dict[str, Any]:
-    """Get complete investigation summary."""
-    if connector is not None:
-        get_connector(connector)
-
-    current = _current_investigation.get()
-
-    if current is None:
-        return {
-            "error": "No active investigation.",
-            "findings": [],
-        }
-
-    finding_statuses = [f["status"] for f in current["findings"]]
-
-    if "issue_found" in finding_statuses:
-        overall_status = "issues_identified"
-    elif finding_statuses and all(s == "normal" for s in finding_statuses):
-        overall_status = "no_issues_found"
-    else:
-        overall_status = "investigation_in_progress"
-
-    return {
-        "investigation_id": current["id"],
-        "problem_description": current["problem_description"],
-        "context": {
-            "report_name": current["report_name"],
-            "company_code": current["company_code"],
-            "fiscal_period": current["fiscal_period"],
-            "version": current.get("version", "001"),
-            "version_name": _VERSION_NAMES.get(current.get("version", "001"), "Unknown"),
-        },
-        "started_at": current["started_at"],
-        "status": overall_status,
-        "total_findings": len(current["findings"]),
-        "findings": current["findings"],
-    }
+    return finish(
+        Outcome.NON_STANDARD_SCOPE,
+        f"Data exists, but not in a legal scope (found: {', '.join(sorted(scopes)) or 'none'}).",
+        "Ask the consolidation team whether these scopes are expected.",
+    )

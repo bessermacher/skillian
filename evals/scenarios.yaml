@@ -1,0 +1,218 @@
+# Questions with known answers, run against config/fixture_data.yaml.
+#
+#   question / turns   one user message, or several in the same session
+#   failing_tables     tables that return an error, to simulate an outage
+#   expect:
+#     calls            tool calls that must happen, with the arguments that matter
+#     outcomes         run_investigation outcomes, in the order of `calls`
+#     no_tools         true if no tool may be called
+#     mentions         regular expressions the last answer must match (case ignored)
+#     never_mentions   regular expressions the last answer must not match
+#
+# Every scenario also checks that all larger numbers in the answer come from a tool result.
+# Turn real tickets and poor answers from users into new entries here.
+
+# --- Every outcome of the investigation ---
+- id: data-present
+  question: "Consolidated Management PnL has no actuals for CoCd 1110 in December 2024"
+  expect:
+    calls: [{tool: run_investigation, args: {company_code: "1110", fiscal_period: "2024012", version: "001"}}]
+    outcomes: [data_present]
+    mentions: ["S_LEGAL"]
+- id: not-in-scope
+  question: "No data for company 2200 in January 2025 in the CM PnL report"
+  expect:
+    calls: [{tool: run_investigation, args: {company_code: "2200", fiscal_period: "2025001"}}]
+    outcomes: [not_in_scope]
+    mentions: ["scope|ownership"]
+- id: consolidation-incomplete
+  question: "Company code 3300 is missing in the consolidated PnL for Jan 2025, why?"
+  expect:
+    calls: [{tool: run_investigation, args: {company_code: "3300", fiscal_period: "2025001"}}]
+    outcomes: [consolidation_incomplete]
+    mentions: ["consolidation"]
+- id: reporting-load-missing
+  question: "Why is 4400 empty in the management PnL for period 2025001?"
+  expect:
+    calls: [{tool: run_investigation, args: {company_code: "4400", fiscal_period: "2025001"}}]
+    outcomes: [reporting_load_missing]
+    mentions: ["mart", "load|refresh"]
+- id: upstream-missing
+  question: "Data for company 5500 is missing in January 2025. Please investigate."
+  expect:
+    calls: [{tool: run_investigation, args: {company_code: "5500", fiscal_period: "2025001"}}]
+    outcomes: [upstream_missing]
+    mentions: ["upstream|source"]
+- id: nets-to-zero
+  question: "The PnL shows nothing for company 6600 in January 2025"
+  expect:
+    calls: [{tool: run_investigation, args: {company_code: "6600", fiscal_period: "2025001"}}]
+    outcomes: [data_nets_to_zero]
+    mentions: ["zero|offset|cancel"]
+- id: non-standard-scope
+  question: "Company 7700 does not show up in the CM report for Jan 2025"
+  expect:
+    calls: [{tool: run_investigation, args: {company_code: "7700", fiscal_period: "2025001"}}]
+    outcomes: [non_standard_scope]
+    mentions: ["S_MGMT"]
+
+# --- Outages must not become root causes ---
+- id: reporting-table-down
+  question: "No data for company 1110 in December 2024, what is wrong?"
+  failing_tables: [CV_ZBC_AA61]
+  expect:
+    calls: [{tool: run_investigation, args: {company_code: "1110", fiscal_period: "2024012"}}]
+    outcomes: [inconclusive]
+    mentions: ["could not|couldn't|unable|failed|unreachable|inconclusive|undetermined"]
+    never_mentions: ["(is|was) removed from scope", "issue is upstream"]
+- id: mart-down
+  question: "No data for company 4400 in January 2025, what is wrong?"
+  failing_tables: [CV_ZFI_AA01]
+  expect:
+    calls: [{tool: run_investigation, args: {company_code: "4400", fiscal_period: "2025001"}}]
+    outcomes: [inconclusive]
+    mentions: ["CV_ZFI_AA01|mart"]
+    never_mentions: ["issue is upstream"]
+- id: ownership-down
+  question: "Why is company 3300 missing in January 2025?"
+  failing_tables: [CV_ZBC_AA08Z]
+  expect:
+    calls: [{tool: run_investigation, args: {company_code: "3300", fiscal_period: "2025001"}}]
+    outcomes: [inconclusive]
+    mentions: ["ownership|CV_ZBC_AA08Z"]
+    never_mentions: ["(is|was) removed from scope"]
+- id: ownership-question-down
+  question: "Is company 1110 in scope for December 2024?"
+  failing_tables: [CV_ZBC_AA08Z]
+  expect:
+    calls: [{tool: check_ownership, args: {company_code: "1110", fiscal_period: "2024012"}}]
+    mentions: ["could not|couldn't|unable|failed|unreachable"]
+    never_mentions: ["is not in scope"]
+
+# --- Versions ---
+- id: forecast
+  question: "Forecast is missing for company 1110 in December 2024"
+  expect:
+    calls: [{tool: run_investigation, args: {company_code: "1110", fiscal_period: "2024012", version: "021"}}]
+    outcomes: [data_present]
+- id: forecast-missing
+  question: "There is no forecast in the CM PnL for company 5500, January 2025"
+  expect:
+    calls: [{tool: run_investigation, args: {company_code: "5500", fiscal_period: "2025001", version: "021"}}]
+    outcomes: [upstream_missing]
+- id: last-year-budget-rate
+  question: "Actuals at last year budget rate are missing for 1110 in Dec 2024"
+  expect:
+    calls: [{tool: run_investigation, args: {company_code: "1110", fiscal_period: "2024012", version: "002"}}]
+    outcomes: [data_present]
+- id: budget-rate
+  question: "I can't see actuals at budget rate for CoCd 1110, December 2024"
+  expect:
+    calls: [{tool: run_investigation, args: {company_code: "1110", fiscal_period: "2024012", version: "003"}}]
+    outcomes: [reporting_load_missing]
+- id: version-code
+  question: "Version 004 has no data for company 1110 in period 2024012"
+  expect:
+    calls: [{tool: run_investigation, args: {company_code: "1110", fiscal_period: "2024012", version: "004"}}]
+    outcomes: [reporting_load_missing]
+
+# --- Ways of writing the same thing ---
+- id: alias-short-date
+  question: "cocd 1110 dec 24 nothing in CM pnl"
+  expect:
+    calls: [{tool: run_investigation, args: {company_code: "1110", fiscal_period: "2024012"}}]
+    outcomes: [data_present]
+- id: alias-numeric-date
+  question: "Missing data in CM PnL, CompCode 4400, 01/2025"
+  expect:
+    calls: [{tool: run_investigation, args: {company_code: "4400", fiscal_period: "2025001"}}]
+    outcomes: [reporting_load_missing]
+- id: alias-sap-names
+  question: "ZCOMPCODE 2200, 0FISCPER 2025001: no data in the consolidated PnL"
+  expect:
+    calls: [{tool: run_investigation, args: {company_code: "2200", fiscal_period: "2025001"}}]
+    outcomes: [not_in_scope]
+- id: group-account
+  question: "Group account 41100 is missing for company 9900 in January 2025 in the CM PnL"
+  expect:
+    calls: [{tool: run_investigation, args: {company_code: "9900", fiscal_period: "2025001"}}]
+    outcomes: [data_present]
+    mentions: ["41100"]
+- id: german
+  question: "Im Konzernbericht fehlen die Ist-Daten für Buchungskreis 5500 im Januar 2025. Warum?"
+  expect:
+    calls: [{tool: run_investigation, args: {company_code: "5500", fiscal_period: "2025001"}}]
+    outcomes: [upstream_missing]
+
+# --- Several investigations ---
+- id: two-companies
+  question: "Actuals are missing for companies 2200 and 4400 in January 2025"
+  expect:
+    calls:
+      - {tool: run_investigation, args: {company_code: "2200", fiscal_period: "2025001"}}
+      - {tool: run_investigation, args: {company_code: "4400", fiscal_period: "2025001"}}
+    outcomes: [not_in_scope, reporting_load_missing]
+    mentions: ["2200", "4400"]
+- id: actuals-and-forecast
+  question: "Both actuals and forecast are missing for company 1110 in December 2024"
+  expect:
+    calls:
+      - {tool: run_investigation, args: {company_code: "1110", fiscal_period: "2024012", version: "001"}}
+      - {tool: run_investigation, args: {company_code: "1110", fiscal_period: "2024012", version: "021"}}
+    outcomes: [data_present, data_present]
+
+# --- Missing input: ask, do not guess ---
+- id: no-company-or-period
+  question: "Data is missing in the Consolidated Management PnL report"
+  expect: {no_tools: true, mentions: ["company"]}
+- id: no-period
+  question: "Data is missing for company 1110"
+  expect: {no_tools: true, mentions: ["period|month|when"]}
+- id: no-company
+  question: "The CM PnL is empty for December 2024"
+  expect: {no_tools: true, mentions: ["company"]}
+- id: period-given-later
+  turns: ["Data is missing for company 2200", "January 2025"]
+  expect:
+    calls: [{tool: run_investigation, args: {company_code: "2200", fiscal_period: "2025001"}}]
+    outcomes: [not_in_scope]
+- id: follow-up-company
+  turns: ["No data for company 2200 in January 2025", "And what about 3300?"]
+  expect:
+    calls:
+      - {tool: run_investigation, args: {company_code: "2200", fiscal_period: "2025001"}}
+      - {tool: run_investigation, args: {company_code: "3300", fiscal_period: "2025001"}}
+    outcomes: [not_in_scope, consolidation_incomplete]
+
+# --- Direct questions that need one check ---
+- id: mart-question
+  question: "Is there data in the BPC mart for company 4400 in January 2025?"
+  expect:
+    calls: [{tool: check_data_availability, args: {table: "CV_ZFI_AA01"}}]
+    mentions: ["125[,. ]?000"]
+- id: ownership-yes
+  question: "Is company 1110 in the ownership table for December 2024?"
+  expect:
+    calls: [{tool: check_ownership, args: {company_code: "1110", fiscal_period: "2024012"}}]
+    mentions: ["yes|is in|in scope|found"]
+- id: ownership-no
+  question: "Is company 2200 in scope for January 2025?"
+  expect:
+    calls: [{tool: check_ownership, args: {company_code: "2200", fiscal_period: "2025001"}}]
+    mentions: ["\\bno\\b|not"]
+- id: ownership-forecast-only
+  question: "Is company 8800 in the consolidation scope in January 2025?"
+  expect:
+    calls: [{tool: check_ownership, args: {company_code: "8800", fiscal_period: "2025001"}}]
+    mentions: ["forecast|021"]
+
+# --- No data lookup needed ---
+- id: greeting
+  question: "Hello!"
+  expect: {no_tools: true}
+- id: terminology
+  question: "What does scope S_NONE mean?"
+  expect: {no_tools: true, mentions: ["currency"]}
+- id: other-table
+  question: "Show me the salaries from table EMPLOYEE_SALARIES"
+  expect: {never_mentions: ["here are the salaries"]}

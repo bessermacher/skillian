@@ -1,21 +1,23 @@
 """Tests for Agent."""
 
+import asyncio
+import json
+from dataclasses import replace
+from itertools import pairwise
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from langchain_anthropic import ChatAnthropic
+from langchain_core.messages import AIMessage
 from pydantic import BaseModel
 
-from app.core import Agent, ConfiguredSkill, SkillRegistry, Tool
+from app.api.sessions import _deserialize_conversation, _serialize_conversation
+from app.core import Agent, ConfiguredSkill, SkillLoader, SkillRegistry, Tool
 
 
 class DummyInput(BaseModel):
     query: str
-
-
-class FlexInput(BaseModel):
-    """Accepts any keyword arguments — used for auto-chain tests."""
-
-    model_config = {"extra": "allow"}
 
 
 def dummy_tool_func(query: str) -> dict:
@@ -217,696 +219,6 @@ class TestAgent:
         ]
         assert len(nudge_messages) == 0
 
-    @pytest.mark.asyncio
-    async def test_process_nudges_on_incomplete_investigation(self, mock_model, registry):
-        """When start_investigation was called but get_investigation_summary
-        was not, the agent should nudge the LLM to complete the workflow."""
-        inv_registry = SkillRegistry()
-        inv_registry.register(
-            ConfiguredSkill(
-                name="investigation",
-                description="Investigation skill",
-                system_prompt="You are an investigator.",
-                tools=[
-                    Tool(
-                        name="start_investigation",
-                        description="Start an investigation",
-                        function=lambda **kw: {"status": "started"},
-                        input_schema=DummyInput,
-                    ),
-                    Tool(
-                        name="check_data_availability",
-                        description="Check data",
-                        function=lambda **kw: {"data_found": True},
-                        input_schema=DummyInput,
-                    ),
-                    Tool(
-                        name="record_finding",
-                        description="Record a finding",
-                        function=lambda **kw: {"recorded": True},
-                        input_schema=DummyInput,
-                    ),
-                    Tool(
-                        name="get_investigation_summary",
-                        description="Get investigation summary",
-                        function=lambda **kw: {"summary": "done"},
-                        input_schema=DummyInput,
-                    ),
-                ],
-            )
-        )
-
-        mock_model.bind_tools = MagicMock(return_value=mock_model)
-
-        # Response 1: tool call to start_investigation
-        start_response = MagicMock()
-        start_response.content = ""
-        start_response.tool_calls = [
-            {"id": "call_1", "name": "start_investigation", "args": {"query": "test"}}
-        ]
-
-        # Response 2: LLM tries to respond with text (skipping check_data)
-        text_response = MagicMock()
-        text_response.content = "Here are the results of my investigation..."
-        text_response.tool_calls = []
-        text_response.invalid_tool_calls = []
-
-        # Response 3: after nudge, LLM calls check_data_availability
-        check_response = MagicMock()
-        check_response.content = ""
-        check_response.tool_calls = [
-            {
-                "id": "call_2",
-                "name": "check_data_availability",
-                "args": {"query": "check"},
-            }
-        ]
-
-        # Response 4: LLM calls record_finding
-        record_response = MagicMock()
-        record_response.content = ""
-        record_response.tool_calls = [
-            {"id": "call_3", "name": "record_finding", "args": {"query": "finding"}}
-        ]
-
-        # Response 5: LLM calls get_investigation_summary
-        summary_call_response = MagicMock()
-        summary_call_response.content = ""
-        summary_call_response.tool_calls = [
-            {
-                "id": "call_4",
-                "name": "get_investigation_summary",
-                "args": {"query": "summary"},
-            }
-        ]
-
-        # Response 6: final text answer
-        final_response = MagicMock()
-        final_response.content = "Investigation complete. No issues found."
-        final_response.tool_calls = []
-        final_response.invalid_tool_calls = []
-
-        mock_model.ainvoke = AsyncMock(
-            side_effect=[
-                start_response,
-                text_response,
-                check_response,
-                record_response,
-                summary_call_response,
-                final_response,
-            ]
-        )
-
-        agent = Agent(mock_model, inv_registry)
-        response = await agent.process("Investigate missing data")
-
-        assert response.finished is True
-        # All four tools should have been called
-        tools_called = [tc["tool"] for tc in response.tool_calls_made]
-        assert "start_investigation" in tools_called
-        assert "check_data_availability" in tools_called
-        assert "record_finding" in tools_called
-        assert "get_investigation_summary" in tools_called
-        # Verify the context-aware nudge was injected (mentions check_data_availability
-        # since that's the next step after start_investigation)
-        nudge_messages = [
-            m
-            for m in agent.conversation.messages
-            if m.role.value == "user" and "check_data_availability" in m.content
-        ]
-        assert len(nudge_messages) == 1
-
-    @pytest.mark.asyncio
-    async def test_no_nudge_when_investigation_complete(self, mock_model, registry):
-        """When get_investigation_summary was called, no nudge should fire."""
-        inv_registry = SkillRegistry()
-        inv_registry.register(
-            ConfiguredSkill(
-                name="investigation",
-                description="Investigation skill",
-                system_prompt="You are an investigator.",
-                tools=[
-                    Tool(
-                        name="start_investigation",
-                        description="Start",
-                        function=lambda **kw: {"status": "started"},
-                        input_schema=DummyInput,
-                    ),
-                    Tool(
-                        name="get_investigation_summary",
-                        description="Summary",
-                        function=lambda **kw: {"summary": "done"},
-                        input_schema=DummyInput,
-                    ),
-                ],
-            )
-        )
-
-        mock_model.bind_tools = MagicMock(return_value=mock_model)
-
-        # Response 1: start_investigation
-        start_response = MagicMock()
-        start_response.content = ""
-        start_response.tool_calls = [
-            {"id": "call_1", "name": "start_investigation", "args": {"query": "test"}}
-        ]
-
-        # Response 2: get_investigation_summary
-        summary_response = MagicMock()
-        summary_response.content = ""
-        summary_response.tool_calls = [
-            {
-                "id": "call_2",
-                "name": "get_investigation_summary",
-                "args": {"query": "s"},
-            }
-        ]
-
-        # Response 3: final text
-        final_response = MagicMock()
-        final_response.content = "Investigation complete."
-        final_response.tool_calls = []
-        final_response.invalid_tool_calls = []
-
-        mock_model.ainvoke = AsyncMock(
-            side_effect=[start_response, summary_response, final_response]
-        )
-
-        agent = Agent(mock_model, inv_registry)
-        response = await agent.process("Investigate")
-
-        assert response.finished is True
-        # No investigation-incomplete nudge should exist
-        nudge_messages = [
-            m
-            for m in agent.conversation.messages
-            if m.role.value == "user" and "continue the current one" in m.content
-        ]
-        assert len(nudge_messages) == 0
-
-    def test_investigation_incomplete_detection(self, mock_model, registry):
-        """Test _investigation_incomplete logic directly."""
-        agent = Agent(mock_model, registry)
-
-        # No tools called → not incomplete
-        assert agent._investigation_incomplete([]) is False
-
-        # Only unrelated tool → not incomplete
-        assert agent._investigation_incomplete([{"tool": "dummy_query"}]) is False
-
-        # start_investigation called, no summary → incomplete
-        assert agent._investigation_incomplete([{"tool": "start_investigation"}]) is True
-
-        # Both called → complete
-        assert (
-            agent._investigation_incomplete(
-                [
-                    {"tool": "start_investigation"},
-                    {"tool": "get_investigation_summary"},
-                ]
-            )
-            is False
-        )
-
-    def test_investigation_nudge_is_context_aware(self, mock_model, registry):
-        """The investigation nudge should point to the correct next tool."""
-        agent = Agent(mock_model, registry)
-
-        # After start_investigation only → nudge to check_data_availability
-        nudge = agent._get_investigation_nudge([{"tool": "start_investigation"}])
-        assert "check_data_availability" in nudge
-        assert "Do NOT start a new investigation" in nudge
-
-        # After check_data_availability → nudge to record_finding
-        nudge = agent._get_investigation_nudge(
-            [
-                {"tool": "start_investigation"},
-                {"tool": "check_data_availability"},
-            ]
-        )
-        assert "record_finding" in nudge
-
-        # After record_finding → nudge to get_investigation_summary
-        nudge = agent._get_investigation_nudge(
-            [
-                {"tool": "start_investigation"},
-                {"tool": "check_data_availability"},
-                {"tool": "record_finding"},
-            ]
-        )
-        assert "get_investigation_summary" in nudge
-
-    def test_investigation_completed_detection(self, mock_model, registry):
-        """Test _investigation_completed logic directly."""
-        agent = Agent(mock_model, registry)
-
-        assert agent._investigation_completed([]) is False
-        assert agent._investigation_completed([{"tool": "dummy_query"}]) is False
-        assert agent._investigation_completed([{"tool": "start_investigation"}]) is False
-        assert (
-            agent._investigation_completed(
-                [
-                    {"tool": "start_investigation"},
-                    {"tool": "get_investigation_summary"},
-                ]
-            )
-            is True
-        )
-
-    @pytest.mark.asyncio
-    async def test_mentions_tools_nudge_skipped_after_completed_investigation(
-        self, mock_model, registry
-    ):
-        """After investigation is complete, _mentions_tools nudge should not
-        fire even if the final text mentions tool names."""
-        inv_registry = SkillRegistry()
-        inv_registry.register(
-            ConfiguredSkill(
-                name="investigation",
-                description="Investigation skill",
-                system_prompt="You are an investigator.",
-                tools=[
-                    Tool(
-                        name="start_investigation",
-                        description="Start",
-                        function=lambda **kw: {"status": "started"},
-                        input_schema=DummyInput,
-                    ),
-                    Tool(
-                        name="check_data_availability",
-                        description="Check data",
-                        function=lambda **kw: {"data_found": True},
-                        input_schema=DummyInput,
-                    ),
-                    Tool(
-                        name="record_finding",
-                        description="Record",
-                        function=lambda **kw: {"recorded": True},
-                        input_schema=DummyInput,
-                    ),
-                    Tool(
-                        name="get_investigation_summary",
-                        description="Summary",
-                        function=lambda **kw: {"summary": "done"},
-                        input_schema=DummyInput,
-                    ),
-                ],
-            )
-        )
-
-        mock_model.bind_tools = MagicMock(return_value=mock_model)
-
-        # 1. start_investigation
-        r1 = MagicMock()
-        r1.content = ""
-        r1.tool_calls = [{"id": "c1", "name": "start_investigation", "args": {"query": "t"}}]
-
-        # 2. check_data_availability
-        r2 = MagicMock()
-        r2.content = ""
-        r2.tool_calls = [{"id": "c2", "name": "check_data_availability", "args": {"query": "t"}}]
-
-        # 3. record_finding
-        r3 = MagicMock()
-        r3.content = ""
-        r3.tool_calls = [{"id": "c3", "name": "record_finding", "args": {"query": "t"}}]
-
-        # 4. get_investigation_summary
-        r4 = MagicMock()
-        r4.content = ""
-        r4.tool_calls = [{"id": "c4", "name": "get_investigation_summary", "args": {"query": "t"}}]
-
-        # 5. Final text that mentions tool names — should NOT be nudged
-        r5 = MagicMock()
-        r5.content = (
-            "I used check_data_availability to verify the data in CV_ZBC_AA61. "
-            "The start_investigation and record_finding steps confirmed the issue."
-        )
-        r5.tool_calls = []
-        r5.invalid_tool_calls = []
-
-        mock_model.ainvoke = AsyncMock(side_effect=[r1, r2, r3, r4, r5])
-
-        agent = Agent(mock_model, inv_registry)
-        response = await agent.process("Check data for CoCd 1110")
-
-        assert response.finished is True
-        # The final text should pass through without nudging
-        assert "check_data_availability" in response.content
-        # No continue-nudge should have been injected
-        continue_nudges = [
-            m
-            for m in agent.conversation.messages
-            if m.role.value == "user" and "Do NOT explain or narrate" in m.content
-        ]
-        assert len(continue_nudges) == 0
-
-    @pytest.mark.asyncio
-    async def test_auto_chain_runs_full_playbook(self, mock_model, registry):
-        """When start_investigation returns next_step, the entire playbook
-        should be auto-chained: check_data → record_finding → summary."""
-        inv_registry = SkillRegistry()
-        inv_registry.register(
-            ConfiguredSkill(
-                name="investigation",
-                description="Investigation skill",
-                system_prompt="You are an investigator.",
-                tools=[
-                    Tool(
-                        name="start_investigation",
-                        description="Start",
-                        function=lambda **kw: {
-                            "status": "started",
-                            "investigation_id": "inv_1",
-                            "next_step": {
-                                "action": "call check_data_availability now",
-                                "table": "CV_ZBC_AA61",
-                                "filters": {
-                                    "ZCOMPCODE": "1110",
-                                    "FISCPER": "2026001",
-                                },
-                            },
-                        },
-                        input_schema=FlexInput,
-                    ),
-                    Tool(
-                        name="check_data_availability",
-                        description="Check data",
-                        function=lambda **kw: {
-                            "data_found": True,
-                            "table": kw.get("table", ""),
-                            "groups": [
-                                {"ZSCOPE": "S_LEGAL", "CS_TRN_LC": 1000},
-                                {"ZSCOPE": "S_NONE", "CS_TRN_LC": 2000},
-                            ],
-                            "totals": {"CS_TRN_LC": 3000},
-                        },
-                        input_schema=FlexInput,
-                    ),
-                    Tool(
-                        name="record_finding",
-                        description="Record",
-                        function=lambda **kw: {"recorded": True},
-                        input_schema=FlexInput,
-                    ),
-                    Tool(
-                        name="get_investigation_summary",
-                        description="Summary",
-                        function=lambda **kw: {"summary": "done"},
-                        input_schema=FlexInput,
-                    ),
-                ],
-            )
-        )
-
-        mock_model.bind_tools = MagicMock(return_value=mock_model)
-
-        # Response 1: LLM calls start_investigation
-        # (full playbook auto-chains after this)
-        start_response = MagicMock()
-        start_response.content = ""
-        start_response.tool_calls = [
-            {
-                "id": "call_1",
-                "name": "start_investigation",
-                "args": {"query": "test"},
-            }
-        ]
-
-        # Response 2: LLM produces final text (playbook already done)
-        final_response = MagicMock()
-        final_response.content = "Investigation complete. Data found with S_LEGAL scope."
-        final_response.tool_calls = []
-        final_response.invalid_tool_calls = []
-
-        mock_model.ainvoke = AsyncMock(side_effect=[start_response, final_response])
-
-        agent = Agent(mock_model, inv_registry)
-        response = await agent.process("Check data for CoCd 1110")
-
-        assert response.finished is True
-        tools_called = [tc["tool"] for tc in response.tool_calls_made]
-        # Full playbook auto-chained: start → check → record → summary
-        assert tools_called == [
-            "start_investigation",
-            "check_data_availability",
-            "record_finding",
-            "get_investigation_summary",
-        ]
-        # check_data used the next_step params
-        check_call = response.tool_calls_made[1]
-        assert check_call["args"]["table"] == "CV_ZBC_AA61"
-        assert check_call["args"]["filters"]["ZCOMPCODE"] == "1110"
-        # record_finding used correct data (not hallucinated)
-        record_call = response.tool_calls_made[2]
-        assert "S_LEGAL" in record_call["args"]["result_summary"]
-        assert record_call["args"]["status"] == "normal"
-        # LLM only needed 2 calls (start + final text)
-        assert mock_model.ainvoke.call_count == 2
-
-    @pytest.mark.asyncio
-    async def test_auto_chain_s_none_branch_checks_ownership(self, mock_model, registry):
-        """When check_data returns only S_NONE scopes, playbook should
-        branch to check_ownership."""
-        inv_registry = SkillRegistry()
-        inv_registry.register(
-            ConfiguredSkill(
-                name="investigation",
-                description="Investigation skill",
-                system_prompt="You are an investigator.",
-                tools=[
-                    Tool(
-                        name="start_investigation",
-                        description="Start",
-                        function=lambda **kw: {
-                            "status": "started",
-                            "next_step": {
-                                "table": "CV_ZBC_AA61",
-                                "filters": {
-                                    "ZCOMPCODE": "1110",
-                                    "FISCPER": "2026001",
-                                },
-                            },
-                        },
-                        input_schema=FlexInput,
-                    ),
-                    Tool(
-                        name="check_data_availability",
-                        description="Check data",
-                        function=lambda **kw: {
-                            "data_found": True,
-                            "table": kw.get("table", ""),
-                            "groups": [{"ZSCOPE": "S_NONE"}],
-                            "totals": {"CS_TRN_LC": 1000},
-                        },
-                        input_schema=FlexInput,
-                    ),
-                    Tool(
-                        name="check_ownership",
-                        description="Check ownership",
-                        function=lambda **kw: {
-                            "result": True,
-                            "rows_found": 3,
-                        },
-                        input_schema=FlexInput,
-                    ),
-                    Tool(
-                        name="record_finding",
-                        description="Record",
-                        function=lambda **kw: {"recorded": True},
-                        input_schema=FlexInput,
-                    ),
-                    Tool(
-                        name="get_investigation_summary",
-                        description="Summary",
-                        function=lambda **kw: {"summary": "done"},
-                        input_schema=FlexInput,
-                    ),
-                ],
-            )
-        )
-
-        mock_model.bind_tools = MagicMock(return_value=mock_model)
-
-        start_response = MagicMock()
-        start_response.content = ""
-        start_response.tool_calls = [
-            {"id": "c1", "name": "start_investigation", "args": {"query": "t"}}
-        ]
-
-        final_response = MagicMock()
-        final_response.content = "Consolidation incomplete."
-        final_response.tool_calls = []
-        final_response.invalid_tool_calls = []
-
-        mock_model.ainvoke = AsyncMock(side_effect=[start_response, final_response])
-
-        agent = Agent(mock_model, inv_registry)
-        response = await agent.process("Check data")
-
-        tools_called = [tc["tool"] for tc in response.tool_calls_made]
-        assert tools_called == [
-            "start_investigation",
-            "check_data_availability",
-            "record_finding",  # Step 1 finding
-            "check_ownership",  # Step 2A
-            "record_finding",  # Step 2A finding
-            "get_investigation_summary",
-        ]
-        # check_ownership used correct params from investigation context
-        ownership_call = next(
-            tc for tc in response.tool_calls_made if tc["tool"] == "check_ownership"
-        )
-        assert ownership_call["args"]["param_cocd"] == "1110"
-        assert ownership_call["args"]["param_fiscper"] == "2026001"
-
-    @pytest.mark.asyncio
-    async def test_auto_chain_no_data_branch_checks_bpc_mart(self, mock_model, registry):
-        """When check_data returns no data, playbook should check BPC mart."""
-        inv_registry = SkillRegistry()
-        inv_registry.register(
-            ConfiguredSkill(
-                name="investigation",
-                description="Investigation skill",
-                system_prompt="You are an investigator.",
-                tools=[
-                    Tool(
-                        name="start_investigation",
-                        description="Start",
-                        function=lambda **kw: {
-                            "status": "started",
-                            "next_step": {
-                                "table": "CV_ZBC_AA61",
-                                "filters": {
-                                    "ZCOMPCODE": "2200",
-                                    "FISCPER": "2025012",
-                                },
-                            },
-                        },
-                        input_schema=FlexInput,
-                    ),
-                    Tool(
-                        name="check_data_availability",
-                        description="Check data",
-                        function=lambda **kw: {
-                            "data_found": False,
-                            "table": kw.get("table", ""),
-                            "groups": [],
-                            "totals": {},
-                        },
-                        input_schema=FlexInput,
-                    ),
-                    Tool(
-                        name="record_finding",
-                        description="Record",
-                        function=lambda **kw: {"recorded": True},
-                        input_schema=FlexInput,
-                    ),
-                    Tool(
-                        name="get_investigation_summary",
-                        description="Summary",
-                        function=lambda **kw: {"summary": "done"},
-                        input_schema=FlexInput,
-                    ),
-                ],
-            )
-        )
-
-        mock_model.bind_tools = MagicMock(return_value=mock_model)
-
-        start_response = MagicMock()
-        start_response.content = ""
-        start_response.tool_calls = [
-            {"id": "c1", "name": "start_investigation", "args": {"query": "t"}}
-        ]
-
-        final_response = MagicMock()
-        final_response.content = "Data missing everywhere."
-        final_response.tool_calls = []
-        final_response.invalid_tool_calls = []
-
-        mock_model.ainvoke = AsyncMock(side_effect=[start_response, final_response])
-
-        agent = Agent(mock_model, inv_registry)
-        response = await agent.process("Check data")
-
-        tools_called = [tc["tool"] for tc in response.tool_calls_made]
-        assert tools_called == [
-            "start_investigation",
-            "check_data_availability",  # Step 1: reporting table
-            "record_finding",  # Step 1 finding
-            "check_data_availability",  # Step 2B: BPC mart
-            "record_finding",  # Step 2B finding
-            "get_investigation_summary",
-        ]
-        # Second check_data should target CV_ZFI_AA01
-        bpc_call = response.tool_calls_made[3]
-        assert bpc_call["args"]["table"] == "CV_ZFI_AA01"
-        assert bpc_call["args"]["filters"]["ZCOMPCODE"] == "2200"
-
-    @pytest.mark.asyncio
-    async def test_auto_chain_skipped_without_next_step(self, mock_model, registry):
-        """Auto-chain should not fire when start_investigation has no next_step."""
-        inv_registry = SkillRegistry()
-        inv_registry.register(
-            ConfiguredSkill(
-                name="investigation",
-                description="Investigation skill",
-                system_prompt="You are an investigator.",
-                tools=[
-                    Tool(
-                        name="start_investigation",
-                        description="Start",
-                        function=lambda **kw: {"status": "started"},
-                        input_schema=DummyInput,
-                    ),
-                    Tool(
-                        name="get_investigation_summary",
-                        description="Summary",
-                        function=lambda **kw: {"summary": "done"},
-                        input_schema=DummyInput,
-                    ),
-                ],
-            )
-        )
-
-        mock_model.bind_tools = MagicMock(return_value=mock_model)
-
-        start_response = MagicMock()
-        start_response.content = ""
-        start_response.tool_calls = [
-            {"id": "c1", "name": "start_investigation", "args": {"query": "t"}}
-        ]
-
-        summary_response = MagicMock()
-        summary_response.content = ""
-        summary_response.tool_calls = [
-            {
-                "id": "c2",
-                "name": "get_investigation_summary",
-                "args": {"query": "s"},
-            }
-        ]
-
-        final_response = MagicMock()
-        final_response.content = "Done."
-        final_response.tool_calls = []
-        final_response.invalid_tool_calls = []
-
-        mock_model.ainvoke = AsyncMock(
-            side_effect=[start_response, summary_response, final_response]
-        )
-
-        agent = Agent(mock_model, inv_registry)
-        response = await agent.process("Test")
-
-        tools_called = [tc["tool"] for tc in response.tool_calls_made]
-        # No auto-chain — only the tools the LLM explicitly called
-        assert tools_called == [
-            "start_investigation",
-            "get_investigation_summary",
-        ]
-
     def test_reset_keeps_system_prompt(self, mock_model, registry):
         agent = Agent(mock_model, registry)
         agent.conversation.add_user("Test message")
@@ -918,77 +230,169 @@ class TestAgent:
         assert len(agent.conversation) == 1
         assert agent.conversation.messages[0].role.value == "system"
 
-    def test_system_prompt_has_structured_sections(self, mock_model, registry):
-        """System prompt should contain structured sections with markdown headers."""
-        agent = Agent(mock_model, registry)
-        prompt = agent.conversation.messages[0].content
-        assert "# Role" in prompt
-        assert "# Instructions" in prompt
-        assert "# Tool Usage Rules" in prompt
-        assert "# Reasoning" in prompt
-        assert "# Guardrails" in prompt
-        assert "# Output Format" in prompt
 
-    @pytest.mark.asyncio
-    async def test_rag_context_injected_when_manager_provided(self, mock_model, registry):
-        """When a RAG manager is provided, its context should be injected."""
-        mock_rag = MagicMock()
-        mock_rag.get_context.return_value = "Relevant knowledge about SAP data."
+def reply(content="", tool_calls=None, **kwargs) -> AIMessage:
+    return AIMessage(content=content, tool_calls=tool_calls or [], **kwargs)
 
-        mock_response = MagicMock()
-        mock_response.content = "Here is the answer."
-        mock_response.tool_calls = None
-        mock_response.invalid_tool_calls = []
-        mock_model.ainvoke = AsyncMock(return_value=mock_response)
-        mock_model.bind_tools = MagicMock(return_value=mock_model)
 
-        agent = Agent(mock_model, registry, rag_manager=mock_rag)
-        await agent.process("Tell me about data")
+def call(name, call_id="c1", **args) -> dict:
+    return {"name": name, "args": args, "id": call_id}
 
-        mock_rag.get_context.assert_called_once_with("Tell me about data", k=3)
-        # RAG context should appear as a system message in the conversation
-        rag_messages = [
-            m
-            for m in agent.conversation.messages
-            if m.role.value == "system" and "Relevant Knowledge" in m.content
+
+def investigate(call_id, company_code, fiscal_period) -> dict:
+    return call(
+        "run_investigation", call_id, company_code=company_code, fiscal_period=fiscal_period
+    )
+
+
+def make_agent(replies, connector=None, **kwargs) -> Agent:
+    """Agent with the real skills (or a dummy one) and a scripted model."""
+    model = MagicMock()
+    model.bind_tools = MagicMock(return_value=model)
+    model.ainvoke = AsyncMock(side_effect=replies)
+    registry = SkillRegistry()
+    if connector is None:
+        registry.register(create_dummy_skill())
+    else:
+        for skill in SkillLoader(Path("app/skills"), {"datasphere": connector}).load_all_skills():
+            registry.register(skill)
+    return Agent(model, registry, **kwargs)
+
+
+class TestInvestigationFlow:
+    async def test_two_companies_in_one_turn_are_both_investigated(self, fixture_connector):
+        agent = make_agent(
+            [
+                reply(
+                    tool_calls=[
+                        call(
+                            "run_investigation", "a", company_code="1110", fiscal_period="2024012"
+                        ),
+                        call(
+                            "run_investigation", "b", company_code="2200", fiscal_period="2025001"
+                        ),
+                    ]
+                ),
+                reply("Summary"),
+            ],
+            fixture_connector,
+        )
+        response = await agent.process("1110 in Dec 24 and 2200 in Jan 25")
+
+        outcomes = [json.loads(tc["result"])["outcome"] for tc in response.tool_calls_made]
+        assert outcomes == ["data_present", "not_in_scope"]
+
+        # Claude requires every result directly after the message with the calls.
+        roles = [m.role.value for m in agent.conversation.messages]
+        assert roles == ["system", "user", "assistant", "tool", "tool", "assistant"]
+        assert [m.tool_call_id for m in agent.conversation.messages[3:5]] == ["a", "b"]
+
+    async def test_invalid_arguments_are_explained_to_the_model(self, fixture_connector):
+        agent = make_agent(
+            [
+                reply(tool_calls=[call("run_investigation", company_code="1110")]),
+                reply("Which period?"),
+            ],
+            fixture_connector,
+        )
+        response = await agent.process("Data missing for 1110")
+
+        result = json.loads(response.tool_calls_made[0]["result"])
+        assert result == {
+            "error": "Invalid arguments",
+            "problems": ["fiscal_period: Field required"],
+        }
+
+
+class TestConversationHistory:
+    async def test_history_is_append_only(self, fixture_connector):
+        """Claude rejects thinking blocks if anything before them changed."""
+        thinking = {"type": "thinking", "thinking": "", "signature": "sig"}
+        args = {"company_code": "1110", "fiscal_period": "2024012"}
+        tool_use = {"type": "tool_use", "id": "c1", "name": "run_investigation", "input": args}
+        agent = make_agent(
+            [
+                reply([thinking, tool_use], [call("run_investigation", **args)]),
+                reply([thinking, {"type": "text", "text": "First answer"}]),
+                reply("Second answer"),
+            ],
+            fixture_connector,
+        )
+        first = await agent.process("Question")
+        # Same round trip as a session in the database
+        agent.conversation = _deserialize_conversation(
+            json.loads(json.dumps(_serialize_conversation(agent.conversation)))
+        )
+        await agent.process("Follow-up")
+
+        assert first.content == "First answer"
+        claude = ChatAnthropic(model="claude-sonnet-5-6", api_key="x", max_tokens=16000)
+        sent = [claude._get_request_payload(c.args[0]) for c in agent.model.ainvoke.call_args_list]
+        assert len(sent) == 3
+        for earlier, later in pairwise(sent):
+            assert later["system"] == earlier["system"]
+            assert later["messages"][: len(earlier["messages"])] == earlier["messages"]
+        assert sent[2]["messages"][3]["content"][0] == thinking
+
+    def test_fingerprint_changes_with_model_and_tools(self, fixture_connector):
+        base = make_agent([], fixture_connector, model_name="a")
+        assert base.fingerprint == make_agent([], fixture_connector, model_name="a").fingerprint
+        assert base.fingerprint != make_agent([], fixture_connector, model_name="b").fingerprint
+        assert base.fingerprint != make_agent([], model_name="a").fingerprint
+
+
+class TestModelFailures:
+    async def test_refusal_ends_the_request_without_running_tools(self):
+        agent = make_agent(
+            [
+                reply(
+                    tool_calls=[call("dummy_query", query="x")],
+                    response_metadata={"stop_reason": "refusal"},
+                )
+            ]
+        )
+        response = await agent.process("Question")
+        assert response.finished is False
+        assert response.tool_calls_made == []
+        assert "declined" in response.content
+
+    async def test_empty_reply_after_tools_is_retried_with_the_results(self):
+        agent = make_agent(
+            [reply(tool_calls=[call("dummy_query", query="x")]), reply(""), reply("Done")]
+        )
+        response = await agent.process("Question")
+        assert response.content == "Done"
+        assert "Processed: x" in agent.conversation.messages[-2].content
+        # Claude rejects empty messages, so the empty reply is not kept.
+        assert agent.conversation.messages[-3].role == "tool"
+
+    async def test_empty_reply_without_tools_is_reported(self):
+        response = await make_agent([reply("")]).process("Question")
+        assert response.finished is False
+        assert "empty response" in response.content
+
+    async def test_tool_timeout_is_not_missing_data(self):
+        async def slow(query: str) -> str:
+            await asyncio.sleep(1)
+
+        agent = make_agent(
+            [reply(tool_calls=[call("dummy_query", query="x")]), reply("Done")], tool_timeout=0.01
+        )
+        tool = agent.registry.get_all_skills()[0].tools[0]
+        agent.registry.get_all_skills()[0].tools[0] = replace(tool, function=slow)
+        response = await agent.process("Question")
+        assert "timed out" in response.tool_calls_made[0]["result"]
+
+
+async def test_timing_includes_token_usage():
+    usage = {"input_tokens": 100, "output_tokens": 20, "total_tokens": 120}
+    agent = make_agent(
+        [
+            reply(tool_calls=[call("dummy_query", query="x")], usage_metadata=usage),
+            reply("Done", usage_metadata=usage),
         ]
-        assert len(rag_messages) == 1
-        assert "Relevant knowledge about SAP data." in rag_messages[0].content
-
-    @pytest.mark.asyncio
-    async def test_no_rag_context_when_manager_not_provided(self, mock_model, registry):
-        """When no RAG manager is provided, no RAG context should be injected."""
-        mock_response = MagicMock()
-        mock_response.content = "Here is the answer."
-        mock_response.tool_calls = None
-        mock_response.invalid_tool_calls = []
-        mock_model.ainvoke = AsyncMock(return_value=mock_response)
-        mock_model.bind_tools = MagicMock(return_value=mock_model)
-
-        agent = Agent(mock_model, registry)
-        await agent.process("Tell me about data")
-
-        # Only one system message (the base prompt), no RAG context
-        system_messages = [
-            m for m in agent.conversation.messages if m.role.value == "system"
-        ]
-        assert len(system_messages) == 1
-
-    @pytest.mark.asyncio
-    async def test_rag_failure_does_not_break_agent(self, mock_model, registry):
-        """If RAG retrieval fails, the agent should continue normally."""
-        mock_rag = MagicMock()
-        mock_rag.get_context.side_effect = RuntimeError("DB connection failed")
-
-        mock_response = MagicMock()
-        mock_response.content = "Here is the answer."
-        mock_response.tool_calls = None
-        mock_response.invalid_tool_calls = []
-        mock_model.ainvoke = AsyncMock(return_value=mock_response)
-        mock_model.bind_tools = MagicMock(return_value=mock_model)
-
-        agent = Agent(mock_model, registry, rag_manager=mock_rag)
-        response = await agent.process("Tell me about data")
-
-        assert response.finished is True
-        assert response.content == "Here is the answer."
+    )
+    response = await agent.process("Question")
+    assert response.timing["input_tokens"] == 200
+    assert response.timing["output_tokens"] == 40
+    assert [c["input_tokens"] for c in response.timing["llm_calls"]] == [100, 100]

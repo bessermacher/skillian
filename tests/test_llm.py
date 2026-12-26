@@ -1,6 +1,7 @@
 """Tests for LLM module."""
 
 import pytest
+from langchain_core.messages import HumanMessage
 
 from app.config import Settings
 from app.llm import LLMFactoryError, create_llm_provider
@@ -57,3 +58,31 @@ class TestOllamaProvider:
 
         model = provider.get_chat_model()
         assert model is not None
+
+
+class TestRequestPayloads:
+    """What is actually sent to the cloud providers."""
+
+    def test_claude_gets_effort_and_no_temperature(self):
+        settings = Settings(
+            llm_provider="anthropic", anthropic_api_key="test-key", llm_temperature=0.1
+        )
+        model = create_llm_provider(settings).get_chat_model()
+        payload = model._get_request_payload([HumanMessage("hi")])
+
+        assert "temperature" not in payload
+        assert payload["output_config"] == {"effort": "medium"}
+        assert payload["max_tokens"] == 16000
+
+    def test_openai_uses_the_responses_api_without_storing(self):
+        settings = Settings(llm_provider="openai", openai_api_key="test-key")
+        model = create_llm_provider(settings).get_chat_model()
+        payload = model._get_request_payload([HumanMessage("hi")])
+
+        assert "input" in payload  # Responses API; Chat Completions uses "messages"
+        assert payload["store"] is False
+        assert payload["include"] == ["reasoning.encrypted_content"]
+        assert "temperature" not in payload
+
+    def test_ollama_keeps_a_low_temperature(self):
+        assert create_llm_provider(Settings()).get_chat_model().temperature == 0.1

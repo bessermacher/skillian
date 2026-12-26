@@ -4,6 +4,8 @@ Tests connect, close, health check, reconnection, error handling,
 and context manager behaviour using mocked hdbcli.
 """
 
+import asyncio
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import MagicMock, patch
 
@@ -12,7 +14,7 @@ import pytest
 from app.connectors.datasphere import (
     DatasphereConnectionError,
     DatasphereConnector,
-    DatasphereError,
+    DatasphereQueryError,
 )
 
 
@@ -74,8 +76,7 @@ class TestConnectorInit:
         assert c.pool_size == 8
 
     def test_not_connected_initially(self, connector):
-        assert connector._connection is None
-        assert connector._executor is None
+        assert not connector.is_connected
 
 
 # ---------------------------------------------------------------------------
@@ -97,8 +98,7 @@ class TestConnect:
             sslValidateCertificate=connector.ssl_validate_certificate,
             connectTimeout=connector.timeout * 1000,
         )
-        assert connector._connection is not None
-        assert connector._executor is not None
+        assert connector.is_connected
 
     @pytest.mark.asyncio
     async def test_connect_is_idempotent(self, connector, mock_dbapi):
@@ -132,19 +132,18 @@ class TestClose:
     @pytest.mark.asyncio
     async def test_close_cleans_up(self, connector, mock_dbapi):
         await connector.connect()
-        mock_conn = connector._connection
+        mock_conn = mock_dbapi.connect.return_value
 
         await connector.close()
 
         mock_conn.close.assert_called_once()
-        assert connector._connection is None
-        assert connector._executor is None
+        assert not connector.is_connected
 
     @pytest.mark.asyncio
     async def test_close_when_not_connected(self, connector):
         """close() on an unconnected connector should be a no-op."""
         await connector.close()  # Should not raise
-        assert connector._connection is None
+        assert not connector.is_connected
 
     @pytest.mark.asyncio
     async def test_close_then_reconnect(self, connector, mock_dbapi):
@@ -157,7 +156,7 @@ class TestClose:
 
         await connector.connect()
         mock_dbapi.connect.assert_called_once()
-        assert connector._connection is not None
+        assert connector.is_connected
 
 
 # ---------------------------------------------------------------------------
@@ -176,11 +175,10 @@ class TestContextManager:
 
         async with connector as ctx:
             assert ctx is connector
-            assert ctx._connection is not None
+            assert ctx.is_connected
 
         # After exiting context, connection should be cleaned up
-        assert connector._connection is None
-        assert connector._executor is None
+        assert not connector.is_connected
 
     @pytest.mark.asyncio
     async def test_context_manager_closes_on_exception(self, mock_dbapi):
@@ -194,7 +192,7 @@ class TestContextManager:
             async with connector:
                 raise RuntimeError("boom")
 
-        assert connector._connection is None
+        assert not connector.is_connected
 
 
 # ---------------------------------------------------------------------------
@@ -211,7 +209,7 @@ class TestHealthCheck:
         mock_cursor = MagicMock()
         mock_cursor.description = [("1",)]
         mock_cursor.fetchall.return_value = [(1,)]
-        connector._connection.cursor.return_value = mock_cursor
+        mock_dbapi.connect.return_value.cursor.return_value = mock_cursor
 
         result = await connector.health_check()
         assert result is True
@@ -228,10 +226,68 @@ class TestHealthCheck:
         # Simulate cursor.execute raising an error
         mock_cursor = MagicMock()
         mock_cursor.execute.side_effect = Exception("connection lost")
-        connector._connection.cursor.return_value = mock_cursor
+        mock_dbapi.connect.return_value.cursor.return_value = mock_cursor
 
         result = await connector.health_check()
         assert result is False
+
+
+# ---------------------------------------------------------------------------
+# Connection pool
+# ---------------------------------------------------------------------------
+
+
+class TestPool:
+    """hdbcli connections must never be used by two threads at once."""
+
+    @pytest.fixture
+    def pool(self, mock_dbapi):
+        """Connector whose connections record concurrent use."""
+        stats = {"opened": 0, "shared": False, "timeouts": set()}
+        barrier = threading.Barrier(3, timeout=5)
+
+        def connect(**_):
+            stats["opened"] += 1
+            in_use = threading.Lock()
+
+            def execute(*_):
+                if not in_use.acquire(blocking=False):
+                    stats["shared"] = True
+                    return
+                barrier.wait()  # all three queries are running at this point
+                in_use.release()
+
+            cursor = MagicMock(description=[("X",)])
+            cursor.fetchall.return_value = [(1,)]
+            cursor.execute.side_effect = execute
+            cursor.setquerytimeout.side_effect = stats["timeouts"].add
+            return MagicMock(cursor=MagicMock(return_value=cursor))
+
+        mock_dbapi.connect.side_effect = connect
+        return DatasphereConnector(host="h", user="u", password="p", pool_size=3, timeout=7), stats
+
+    async def test_parallel_queries_use_separate_connections(self, pool):
+        connector, stats = pool
+        for _ in range(2):  # the second round reuses the pool
+            results = await asyncio.gather(*(connector.execute_sql("SELECT 1") for _ in range(3)))
+            assert results == [[{"X": 1}]] * 3
+        await connector.close()
+
+        assert stats["shared"] is False
+        assert stats["opened"] == 3
+        assert stats["timeouts"] == {7}
+
+    async def test_failed_connection_is_replaced(self, connector, mock_dbapi):
+        broken, healthy = MagicMock(), MagicMock()
+        broken.cursor.return_value.execute.side_effect = Exception("connection lost")
+        healthy.cursor.return_value.description = [("X",)]
+        healthy.cursor.return_value.fetchall.return_value = [(1,)]
+        mock_dbapi.connect.side_effect = [broken, healthy]
+
+        with pytest.raises(DatasphereQueryError, match="connection lost"):
+            await connector.execute_sql("SELECT 1")
+        broken.close.assert_called_once()
+        assert await connector.execute_sql("SELECT 1") == [{"X": 1}]
 
 
 # ---------------------------------------------------------------------------

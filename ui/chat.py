@@ -7,6 +7,17 @@ import requests
 import streamlit as st
 
 DEFAULT_BACKEND_URL = os.getenv("BACKEND_URL", "http://localhost:8000")
+API_KEY = os.getenv("API_KEY")
+AUTH_HEADERS = {"Authorization": f"Bearer {API_KEY}"} if API_KEY else {}
+
+# Each one has a different cause, see config/fixture_data.yaml
+DEMO_QUESTIONS = [
+    "No data for company 2200 in January 2025",
+    "Why is company 3300 missing in January 2025?",
+    "Company 4400 is empty in the PnL for January 2025",
+    "The PnL shows nothing for company 6600 in January 2025",
+    "Actuals are missing for company 1110 in December 2024",
+]
 
 # Page configuration
 st.set_page_config(
@@ -20,6 +31,8 @@ if "messages" not in st.session_state:
     st.session_state.messages = []
 if "session_id" not in st.session_state:
     st.session_state.session_id = None
+
+clicked_question = None
 
 # Sidebar
 with st.sidebar:
@@ -50,6 +63,14 @@ with st.sidebar:
             data = health.json()
             st.success(f"Backend: {data.get('status', 'ok')}")
             st.caption(f"LLM: {data.get('llm_provider', 'unknown')}")
+            if data.get("llm_provider") == "scripted":
+                st.warning("No AI model connected: answers follow fixed rules")
+            if data.get("demo_mode"):
+                st.warning("Demo mode: all data is invented")
+                st.caption("Try one of these:")
+                for question in DEMO_QUESTIONS:
+                    if st.button(question, use_container_width=True):
+                        clicked_question = question
         else:
             st.error("Backend unhealthy")
     except requests.exceptions.RequestException:
@@ -102,7 +123,8 @@ def parse_sse_stream(response):
 
 
 # Chat input
-if prompt := st.chat_input("Ask about SAP BW data issues..."):
+typed_question = st.chat_input("Ask about SAP BW data issues...")
+if prompt := typed_question or clicked_question:
     # Add user message to history
     st.session_state.messages.append({"role": "user", "content": prompt})
 
@@ -119,6 +141,7 @@ if prompt := st.chat_input("Ask about SAP BW data issues..."):
             response = requests.post(
                 f"{backend_url}/api/v1/chat/stream",
                 json=payload,
+                headers=AUTH_HEADERS,
                 stream=True,
                 timeout=600,
             )
@@ -199,6 +222,10 @@ if prompt := st.chat_input("Ask about SAP BW data issues..."):
                 if timing_info:
                     with st.expander("Timing", expanded=False):
                         st.write(f"**Total:** {timing_info['total_seconds']:.1f}s")
+                        st.write(
+                            f"**Tokens:** {timing_info.get('input_tokens', 0):,} in, "
+                            f"{timing_info.get('output_tokens', 0):,} out"
+                        )
                         for llm in timing_info.get("llm_calls", []):
                             st.write(
                                 f"LLM call (step {llm['iteration']}): "

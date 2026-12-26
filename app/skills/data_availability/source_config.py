@@ -1,10 +1,11 @@
 """Pydantic models and loader for investigation_sources.yaml."""
 
 from pathlib import Path
-from typing import Any
 
 import yaml
 from pydantic import BaseModel, Field
+
+VERSION_COLUMN = "ZVERSION"
 
 
 class MeasureConfig(BaseModel):
@@ -51,6 +52,27 @@ class TableConfig(BaseModel):
     default_filters: dict[str, str] = {}
 
 
+class TableInfo(BaseModel):
+    """Everything needed to query one configured table."""
+
+    check_dimensions: list[DimensionConfig]
+    default_group_by: list[str]
+    measures: list[MeasureConfig] = []
+    default_filters: dict[str, str] = {}
+    versions: list[str] = []  # empty when the table has no version column
+
+    def resolve_column(self, name: str) -> str | None:
+        """Map a column name or alias to a configured column, or None if not allowed."""
+        wanted = name.strip().lower()
+        for dim in self.check_dimensions:
+            if wanted == dim.column.lower() or wanted in (a.lower() for a in dim.aliases):
+                return dim.column
+        for column in self.default_filters:
+            if wanted == column.lower():
+                return column
+        return None
+
+
 class InvestigationSourceConfig(BaseModel):
     """Top-level investigation source configuration."""
 
@@ -61,38 +83,42 @@ class InvestigationSourceConfig(BaseModel):
 
     model_config = {"populate_by_name": True}
 
-    def get_table_info(self, table_name: str) -> dict[str, Any] | None:
-        """Get config for a table by its Datasphere table name.
+    def get_table_info(self, table_name: str) -> TableInfo | None:
+        """Get query settings for a configured table, or None if it is not configured."""
+        for report in self.reports.values():
+            versions = [v.code for v in report.versions if v.table == table_name]
+            if not versions:
+                continue
+            default_filters = dict(report.default_filters)
+            # A report can span several tables. The default version must be one that this
+            # table holds, or the query silently matches nothing.
+            if default_filters.get(VERSION_COLUMN, versions[0]) not in versions:
+                default_filters[VERSION_COLUMN] = versions[0]
+            return TableInfo(
+                check_dimensions=report.check_dimensions,
+                default_group_by=report.default_group_by,
+                measures=report.measures,
+                default_filters=default_filters,
+                versions=versions,
+            )
 
-        Searches through both reports (all version tables) and standalone tables.
-
-        Returns:
-            Dict with 'default_group_by', 'check_dimensions', 'source_name',
-            and 'source_type', or None if not found.
-        """
-        for name, report in self.reports.items():
-            for version in report.versions:
-                if version.table == table_name:
-                    return {
-                        "source_name": name,
-                        "source_type": "report",
-                        "default_group_by": report.default_group_by,
-                        "check_dimensions": report.check_dimensions,
-                        "measures": report.measures,
-                        "default_filters": report.default_filters,
-                    }
-
-        for name, table_cfg in self.tables.items():
+        for table_cfg in self.tables.values():
             if table_cfg.table == table_name:
-                return {
-                    "source_name": name,
-                    "source_type": "table",
-                    "default_group_by": table_cfg.default_group_by,
-                    "check_dimensions": table_cfg.check_dimensions,
-                    "measures": table_cfg.measures,
-                    "default_filters": table_cfg.default_filters,
-                }
+                return TableInfo(
+                    check_dimensions=table_cfg.check_dimensions,
+                    default_group_by=table_cfg.default_group_by,
+                    measures=table_cfg.measures,
+                    default_filters=table_cfg.default_filters,
+                )
 
+        return None
+
+    def get_version(self, code: str) -> VersionConfig | None:
+        """Get a report version (name and backing table) by its code."""
+        for report in self.reports.values():
+            for version in report.versions:
+                if version.code == code:
+                    return version
         return None
 
     def get_all_table_names(self) -> list[str]:
